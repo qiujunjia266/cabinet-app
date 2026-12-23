@@ -1,0 +1,39 @@
+import Foundation
+
+enum ChatRole: String, Codable, Sendable {
+    case system
+    case user
+    case assistant
+}
+
+struct ChatMessage: Codable, Sendable {
+    let role: ChatRole
+    let content: String
+}
+
+struct LLMRequest: Sendable {
+    let systemPrompt: String
+    let messages: [ChatMessage]
+    let model: String
+    let temperature: Double?
+    let topP: Double?
+    let maxTokens: Int?
+    let timeout: TimeInterval
+    let expectsJSON: Bool
+    let providerID: UUID
+}
+
+struct LLMResponse: Sendable {
+    let text: String
+    let promptTokens: Int?
+    let completionTokens: Int?
+    let latency: TimeInterval
+}
+
+protocol LLMClient: Sendable {
+    func complete(_ request: LLMRequest) async throws -> LLMResponse
+}
+
+protocol LLMClientFactory: Sendable {
+    func makeClient(for provider: ProviderConfig) throws -> any LLMClient
+}

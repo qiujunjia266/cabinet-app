@@ -1,0 +1,61 @@
+name: Build iOS Unsigned IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      configuration:
+        description: 'Build configuration (Release or Debug)'
+        required: false
+        default: 'Release'
+        type: choice
+        options:
+          - Release
+          - Debug
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  build-unsigned-ipa:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build unsigned iOS app
+        env:
+          CONFIGURATION: ${{ inputs.configuration || 'Release' }}
+        run: |
+          xcodebuild -project CabinetApp.xcodeproj \
+            -scheme CabinetApp \
+            -configuration "$CONFIGURATION" \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath ./build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_STYLE=Manual \
+            CODE_SIGN_IDENTITY= \
+            CODE_SIGN_ENTITLEMENTS= \
+            DEVELOPMENT_TEAM= \
+            build
+
+      - name: Pack unsigned IPA
+        env:
+          CONFIGURATION: ${{ inputs.configuration || 'Release' }}
+        run: |
+          mkdir -p Payload
+          cp -R "build/Build/Products/${CONFIGURATION}-iphoneos/CabinetApp.app" Payload/
+          zip -qry CabinetApp-unsigned.ipa Payload
+          unzip -l CabinetApp-unsigned.ipa | grep -q 'Payload/CabinetApp.app/Info.plist'
+          file "build/Build/Products/${CONFIGURATION}-iphoneos/CabinetApp.app/CabinetApp" | grep -q arm64
+
+      - name: Upload unsigned IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CabinetApp-unsigned-ipa
+          path: CabinetApp-unsigned.ipa
+          retention-days: 30
