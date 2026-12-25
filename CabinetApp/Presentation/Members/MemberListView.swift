@@ -115,9 +115,9 @@ struct MemberDetailView: View {
     var body: some View {
         ScrollView {
             VStack(spacing: Theme.spacing) {
-                Toggle("参与讨论", isOn: Binding(
+                Toggle("参与讨论", isOn: Binding<Bool>(
                     get: { member.isEnabled },
-                    set: { Task { await viewModel.setEnabled(member, enabled: $0, container: container) } }
+                    set: { newValue in applyEnabled(newValue) }
                 ))
                 .padding()
                 .background(Theme.card, in: RoundedRectangle(cornerRadius: Theme.radiusMedium))
@@ -132,5 +132,10 @@ struct MemberDetailView: View {
         .toolbar {
             Button("编辑") { onEdit(member) }
         }
+    }
+
+    @MainActor
+    private func applyEnabled(_ enabled: Bool) {
+        Task { await viewModel.setEnabled(member, enabled: enabled, container: container) }
     }
 }
