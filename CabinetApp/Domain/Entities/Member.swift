@@ -16,7 +16,7 @@ struct ProviderBinding: Codable, Sendable, Equatable {
 }
 
 struct Member: Identifiable, Codable, Sendable, Equatable {
-    let id: UUID
+    var id: UUID
     var name: String
     var shortName: String
     var tier: MemberTier
