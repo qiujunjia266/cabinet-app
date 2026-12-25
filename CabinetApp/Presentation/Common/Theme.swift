@@ -21,5 +21,6 @@ enum Theme {
     static let sectionTitle = Font.headline
     static let body = Font.body
     static let caption = Font.caption
+    static let caption2 = Font.caption2
     static let mono = Font.system(.footnote, design: .monospaced)
 }
