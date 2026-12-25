@@ -37,7 +37,7 @@ struct OpenAICompatibleClient: LLMClient, Sendable {
         if let apiError = envelope.error, !apiError.message.isEmpty {
             throw NetworkError.serverError(status: 500, message: apiError.message)
         }
-        guard let text = envelope.choices?.first?.message?.content, !text.isEmpty else {
+        guard let text = envelope.choices?.first?.message.content, !text.isEmpty else {
             throw NetworkError.decodingFailed("OpenAI 兼容响应缺少 choices[0].message.content")
         }
         return LLMResponse(
