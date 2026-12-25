@@ -52,13 +52,13 @@ enum StructuredResultParser {
     ) -> StructuredResult? {
         let conclusion = nonEmptyString(object["finalConclusion"])
             ?? nonEmptyString(object["final_conclusion"])
-        let consensus = stringArray(object["consensus"])
+        let consensus = stringArray(object["consensus"]) ?? []
         let disagreements = stringArray(object["keyDisagreements"])
-            ?? stringArray(object["key_disagreements"])
+            ?? stringArray(object["key_disagreements"]) ?? []
         let basis = stringArray(object["reasoningBasis"])
-            ?? stringArray(object["reasoning_basis"])
+            ?? stringArray(object["reasoning_basis"]) ?? []
         let risks = stringArray(object["risksAndOpenQuestions"])
-            ?? stringArray(object["risks_and_open_questions"])
+            ?? stringArray(object["risks_and_open_questions"]) ?? []
         guard conclusion != nil || !consensus.isEmpty || !disagreements.isEmpty
                 || !basis.isEmpty || !risks.isEmpty else {
             return nil
