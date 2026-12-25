@@ -384,19 +384,43 @@ actor DiscussionOrchestrator {
 
         var summaryResult: StructuredResult?
         do {
+            let hostProvider = Self.resolveProvider(for: host, providers: providers)
+            let baseSystemPrompt = MemberPromptBuilder.hostSummaryPrompt(question: question, failedSummary: failedSummary)
             let text = try await callHost(
-                provider: Self.resolveProvider(for: host, providers: providers),
+                provider: hostProvider,
                 host: host,
                 config: config,
-                systemPrompt: MemberPromptBuilder.hostSummaryPrompt(question: question, failedSummary: failedSummary),
+                systemPrompt: baseSystemPrompt,
                 userPrompt: summaryUserPrompt,
                 temperature: 0.2,
-                maxTokens: 2300,
+                maxTokens: 4096,
                 expectsJSON: true
             )
             let parsed = StructuredResultParser.parse(text)
-            summaryResult = parsed
-            box.yield(.summaryParsed(parsed))
+            let needsRetry = parsed.parseStrategy == .plainTextFallback
+                || parsed.parseStrategy == .sectionFallback
+                || (parsed.consensus.isEmpty && parsed.keyDisagreements.isEmpty
+                    && parsed.reasoningBasis.isEmpty && parsed.risksAndOpenQuestions.isEmpty)
+            let finalParsed: StructuredResult
+            if needsRetry {
+                let retryPrompt = baseSystemPrompt
+                    + "\n\n重要：上一次输出被截断或格式不正确。请重新输出一个简短、完整、可解析的 JSON 对象，5 项字段全部给出，每项最多 2 条、每条不超过 60 字，不要输出 Markdown 围栏或额外说明。"
+                let retryText = try await callHost(
+                    provider: hostProvider,
+                    host: host,
+                    config: config,
+                    systemPrompt: retryPrompt,
+                    userPrompt: summaryUserPrompt,
+                    temperature: 0.1,
+                    maxTokens: 4096,
+                    expectsJSON: true
+                )
+                finalParsed = StructuredResultParser.parse(retryText)
+            } else {
+                finalParsed = parsed
+            }
+            summaryResult = finalParsed
+            box.yield(.summaryParsed(finalParsed))
         } catch let error as NetworkError {
             if case .unauthorized = error,
                let provider = Self.resolveProvider(for: host, providers: providers) {
