@@ -73,8 +73,10 @@ struct HistoryListView: View {
                     .padding(.vertical, 4)
                 }
                 .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                    Button("删除", role: .destructive) {
-                        Task { await viewModel.delete(session, container: container) }
+                    Button(role: .destructive) {
+                        deleteSession(session)
+                    } label: {
+                        Text("删除")
                     }
                 }
             }
@@ -89,5 +91,10 @@ struct HistoryListView: View {
         .task(id: viewModel.query) { await viewModel.load(container: container) }
         .refreshable { await viewModel.load(container: container) }
         .onChange(of: viewModel.statusFilter) { _, _ in Task { await viewModel.load(container: container) } }
+    }
+
+    @MainActor
+    private func deleteSession(_ session: SessionSnapshot) {
+        Task { await viewModel.delete(session, container: container) }
     }
 }
