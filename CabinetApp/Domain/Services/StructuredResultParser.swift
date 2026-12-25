@@ -20,6 +20,9 @@ enum StructuredResultParser {
             }
             return result
         }
+        if let recovered = partialJSONRecovery(rawText) {
+            return recovered
+        }
         if let sectioned = sectionFallback(rawText) {
             return sectioned
         }
@@ -105,6 +108,76 @@ enum StructuredResultParser {
             return lines.isEmpty ? nil : lines
         }
         return nil
+    }
+
+    /// 主持人输出在中途被截断时，按字段抢救出可用的结构化内容
+    private static func partialJSONRecovery(_ rawText: String) -> StructuredResult? {
+        let sources = [JSONRepair.fencedJSON(from: rawText) ?? rawText, rawText]
+        for source in sources {
+            let repaired = JSONRepair.repaired(source)
+            let conclusion = extractJSONStringField(named: "finalConclusion", from: repaired)
+                ?? extractJSONStringField(named: "final_conclusion", from: repaired)
+            let consensus = extractJSONStringArrayField(named: "consensus", from: repaired)
+            let disagreements = extractJSONStringArrayField(named: "keyDisagreements", from: repaired)
+                ?? extractJSONStringArrayField(named: "key_disagreements", from: repaired)
+            let basis = extractJSONStringArrayField(named: "reasoningBasis", from: repaired)
+                ?? extractJSONStringArrayField(named: "reasoning_basis", from: repaired)
+            let risks = extractJSONStringArrayField(named: "risksAndOpenQuestions", from: repaired)
+                ?? extractJSONStringArrayField(named: "risks_and_open_questions", from: repaired)
+            guard conclusion != nil || !consensus.isEmpty || !disagreements.isEmpty
+                    || !basis.isEmpty || !risks.isEmpty else {
+                continue
+            }
+            return StructuredResult(
+                finalConclusion: conclusion ?? "（主持人未给出单一结论，见下列分项）",
+                consensus: consensus,
+                keyDisagreements: disagreements,
+                reasoningBasis: basis,
+                risksAndOpenQuestions: risks,
+                confidence: nil,
+                rawText: rawText,
+                parseStrategy: .repairedJSON
+            )
+        }
+        return nil
+    }
+
+    private static func extractJSONStringField(named key: String, from text: String) -> String? {
+        let pattern = "\"" + NSRegularExpression.escapedPattern(for: key) + "\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)"
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..<text.endIndex, in: text)),
+              let group = Range(match.range(at: 1), in: text) else {
+            return nil
+        }
+        let raw = String(text[group])
+        let unescaped = raw.replacingOccurrences(of: "\\n", with: "\n")
+            .replacingOccurrences(of: "\\r", with: "\r")
+            .replacingOccurrences(of: "\\t", with: "\t")
+            .replacingOccurrences(of: "\\\"", with: "\"")
+            .replacingOccurrences(of: "\\\\", with: "\\")
+        return nonEmptyString(unescaped)
+    }
+
+    private static func extractJSONStringArrayField(named key: String, from text: String) -> [String] {
+        let pattern = "\"" + NSRegularExpression.escapedPattern(for: key) + "\"\\s*:\\s*\\[([^\\]]*)"
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..<text.endIndex, in: text)),
+              let group = Range(match.range(at: 1), in: text) else {
+            return []
+        }
+        var body = String(text[group])
+        if let nextField = try? NSRegularExpression(pattern: "\\n\\s*\"[A-Za-z_]+\"\\s*:"),
+           let boundary = nextField.firstMatch(in: body, range: NSRange(body.startIndex..<body.endIndex, in: body)),
+           let cut = Range(boundary.range, in: body) {
+            body = String(body[..<cut.lowerBound])
+        }
+        let itemPattern = "\"((?:[^\"\\\\]|\\\\.)*)\""
+        guard let itemRegex = try? NSRegularExpression(pattern: itemPattern) else { return [] }
+        return itemRegex.matches(in: body, range: NSRange(body.startIndex..<body.endIndex, in: body))
+            .compactMap { match in
+                guard let group = Range(match.range(at: 1), in: body) else { return nil }
+                return nonEmptyString(String(body[group]))
+            }
     }
 
     private static func sectionFallback(_ rawText: String) -> StructuredResult? {
