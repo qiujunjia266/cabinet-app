@@ -14,7 +14,7 @@ struct StructuredResultView: View {
             }
 
             if result.parseStrategy == .sectionFallback || result.parseStrategy == .plainTextFallback {
-                Text("主持人输出未能按严格 JSON 解析，已启用降级；原文完整保留，可本地重新解析。")
+                Text("主持人输出不完整或格式异常，已启用降级；原文完整保留，可本地重新解析。")
                     .font(Theme.caption)
                     .foregroundStyle(Theme.warning)
                 Button("本地重新解析原文") {
