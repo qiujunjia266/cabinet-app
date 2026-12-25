@@ -20,7 +20,7 @@ struct RootView: View {
     @State private var biometricError: String?
 
     var body: some View {
-        TabView(selection: $router.selectedTab) {
+        TabView(selection: Bindable(router).selectedTab) {
             NavigationStack {
                 DiscussionLaunchView()
             }
@@ -53,7 +53,7 @@ struct RootView: View {
             }
             .tag(AppRouter.Tab.settings)
         }
-        .fullScreenCover(isPresented: $router.showLiveView) {
+        .fullScreenCover(isPresented: Bindable(router).showLiveView) {
             if let sessionID = router.activeSessionID {
                 NavigationStack {
                     DiscussionLiveView(sessionID: sessionID)
