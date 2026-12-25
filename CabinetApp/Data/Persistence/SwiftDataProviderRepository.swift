@@ -17,7 +17,8 @@ final class SwiftDataProviderRepository: ProviderRepository {
     }
 
     func save(_ provider: ProviderConfig) async throws {
-        let predicate = #Predicate<ProviderRecord> { $0.id == provider.id }
+        let providerID = provider.id
+        let predicate = #Predicate<ProviderRecord> { $0.id == providerID }
         let existing = try context.fetch(FetchDescriptor<ProviderRecord>(predicate: predicate))
         if let record = existing.first {
             record.update(from: provider)
