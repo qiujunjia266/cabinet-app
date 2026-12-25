@@ -126,7 +126,7 @@ actor DiscussionOrchestrator {
         var consecutiveEmptyRounds = 0
 
         // MARK: 阶段 A：初轮独立分析
-        try await waitIfPaused(sessionID)
+        try await waitIfPaused(sessionID: sessionID)
         box.yield(.phaseChanged(.initial))
         try? await writer.updatePhase(.initial, for: sessionID)
 
@@ -171,7 +171,7 @@ actor DiscussionOrchestrator {
         // MARK: 阶段 B：多轮质询
         if config.rounds > 0 {
         for round in 1...config.rounds {
-            try await waitIfPaused(sessionID)
+            try await waitIfPaused(sessionID: sessionID)
             box.yield(.phaseChanged(.inquiry))
             try? await writer.updatePhase(.inquiry, for: sessionID)
 
@@ -320,7 +320,7 @@ actor DiscussionOrchestrator {
                             config: config,
                             box: box
                         )
-                        try? await self.waitIfPaused(sessionID)
+                        try? await self.waitIfPaused(sessionID: sessionID)
                         return outcome
                     }
                 }
@@ -357,7 +357,7 @@ actor DiscussionOrchestrator {
         }
 
         // MARK: 阶段 C：结构化汇总
-        try await waitIfPaused(sessionID)
+        try await waitIfPaused(sessionID: sessionID)
         box.yield(.phaseChanged(.summary))
         try? await writer.updatePhase(.summary, for: sessionID)
 
@@ -385,7 +385,7 @@ actor DiscussionOrchestrator {
         var summaryResult: StructuredResult?
         do {
             let text = try await callHost(
-                provider: resolveProvider(for: host, providers: providers),
+                provider: Self.resolveProvider(for: host, providers: providers),
                 host: host,
                 config: config,
                 systemPrompt: MemberPromptBuilder.hostSummaryPrompt(question: question, failedSummary: failedSummary),
@@ -711,7 +711,7 @@ actor DiscussionOrchestrator {
             return "[T\(DateFormatting.shortID(turn.id))] \(turn.memberName)(R\(turn.roundIndex)/\(turn.kind.rawValue))：\(body)"
         }
         let initialLines = zip(turns, lines).filter { $0.0.roundIndex == 0 }.map { $0.1 }
-        let recentPairs = zip(turns, lines).filter { $0.0.roundIndex > 0 }.reversed()
+        let recentLines = zip(turns, lines).filter { $0.0.roundIndex > 0 }.map { $0.1 }.reversed()
         var selectedInitial: [String] = []
         var used = 0
         for line in initialLines {
@@ -720,7 +720,7 @@ actor DiscussionOrchestrator {
             used += line.count + 1
         }
         var selectedRecent: [String] = []
-        for line in recentPairs {
+        for line in recentLines {
             guard used + line.count <= maxChars else { break }
             selectedRecent.append(line)
             used += line.count + 1
