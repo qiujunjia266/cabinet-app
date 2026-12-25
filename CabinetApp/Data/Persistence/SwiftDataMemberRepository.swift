@@ -17,7 +17,8 @@ final class SwiftDataMemberRepository: MemberRepository {
     }
 
     func save(_ member: Member) async throws {
-        let predicate = #Predicate<MemberRecord> { $0.id == member.id }
+        let memberID = member.id
+        let predicate = #Predicate<MemberRecord> { $0.id == memberID }
         let existing = try context.fetch(FetchDescriptor<MemberRecord>(predicate: predicate))
         if let record = existing.first {
             record.update(from: member)
