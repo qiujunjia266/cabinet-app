@@ -21,10 +21,10 @@ final class DiscussionLaunchViewModel {
         if selectedMemberIDs.isEmpty {
             selectedMemberIDs = Set(members.filter { $0.isEnabled }.prefix(4).map { $0.id })
         }
-        refreshMissingKeys()
+        refreshMissingKeys(container: container)
     }
 
-    func refreshMissingKeys() {
+    func refreshMissingKeys(container: AppContainer) {
         let defaultProvider = providers.first
         var result: [String] = []
         for member in members where selectedMemberIDs.contains(member.id) {
@@ -188,7 +188,7 @@ struct DiscussionLaunchView: View {
             }
         }
         .task { await viewModel.load(container: container) }
-        .onChange(of: viewModel.selectedMemberIDs) { _, _ in viewModel.refreshMissingKeys() }
+        .onChange(of: viewModel.selectedMemberIDs) { _, _ in viewModel.refreshMissingKeys(container: container) }
     }
 
 }
