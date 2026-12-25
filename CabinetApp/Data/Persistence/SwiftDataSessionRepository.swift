@@ -127,13 +127,14 @@ final class SwiftDataSessionRepository: SessionRepository, DiscussionWriting {
     // MARK: - Helpers
 
     private func snapshot(for record: SessionRecord) -> SessionSnapshot {
-        let turnPredicate = #Predicate<TurnRecord> { $0.sessionID == record.id }
+        let sessionID = record.id
+        let turnPredicate = #Predicate<TurnRecord> { $0.sessionID == sessionID }
         let turns = (try? context.fetch(FetchDescriptor<TurnRecord>(
             predicate: turnPredicate,
             sortBy: [SortDescriptor(\.startedAt, order: .forward)]
         )).map { $0.entity }) ?? []
 
-        let disagreementPredicate = #Predicate<DisagreementRecord> { $0.sessionID == record.id }
+        let disagreementPredicate = #Predicate<DisagreementRecord> { $0.sessionID == sessionID }
         let disagreements = (try? context.fetch(FetchDescriptor<DisagreementRecord>(
             predicate: disagreementPredicate,
             sortBy: [SortDescriptor(\.roundIndex, order: .forward)]
