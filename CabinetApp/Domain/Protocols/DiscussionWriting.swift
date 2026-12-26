@@ -9,4 +9,5 @@ protocol DiscussionWriting: Sendable {
     func updateStatus(_ status: SessionStatus, for sessionID: UUID) async throws
     func updateUsage(_ usage: UsageTotals, for sessionID: UUID) async throws
     func finalizeSession(_ sessionID: UUID, result: StructuredResult?, status: SessionStatus, usage: UsageTotals) async throws
+    func appendFollowUp(_ record: FollowUpRecord, to sessionID: UUID) async throws
 }
