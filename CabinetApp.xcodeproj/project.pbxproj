@@ -76,6 +76,7 @@
 		A3675F6358C1969DB8A88AFE /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 8570C525E4CD7D1AA803B004 /* Assets.xcassets */; };
 		A1B2C3D4E5F60718293A4B5C /* FollowUpRequest.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F60718293A4B5D /* FollowUpRequest.swift */; };
 		A1B2C3D4E5F60718293A4B5E /* FollowUpComposerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F60718293A4B5F /* FollowUpComposerView.swift */; };
+		A1B2C3D4E5F60718293A4B610 /* SpeechActClassifier.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F60718293A4B611 /* SpeechActClassifier.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -112,6 +113,7 @@
 		DEA10E3CCE8874A6672CE44C /* DiscussionSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiscussionSession.swift; sourceTree = "<group>"; };
 		A1B2C3D4E5F60718293A4B5D /* FollowUpRequest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FollowUpRequest.swift; sourceTree = "<group>"; };
 		A1B2C3D4E5F60718293A4B5F /* FollowUpComposerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FollowUpComposerView.swift; sourceTree = "<group>"; };
+		A1B2C3D4E5F60718293A4B611 /* SpeechActClassifier.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpeechActClassifier.swift; sourceTree = "<group>"; };
 		D0FD94B14E674CB32AD7A0DE /* HostDirection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostDirection.swift; sourceTree = "<group>"; };
 		B67199181FB9D029CC3ECEC4 /* Member.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Member.swift; sourceTree = "<group>"; };
 		98E04E623667D8486D262381 /* NetworkError.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NetworkError.swift; sourceTree = "<group>"; };
@@ -308,6 +310,7 @@
 			isa = PBXGroup;
 			children = (
 				0D7E49360F3F1EDF6FDBA961 /* DisagreementHeuristic.swift */,
+				A1B2C3D4E5F60718293A4B611 /* SpeechActClassifier.swift */,
 				5FBB8CC15498F2FBDE9B46B0 /* DiscussionOrchestrator.swift */,
 				8BFB31D497CBEB10914E8FF3 /* MemberPromptBuilder.swift */,
 				7D0EC72BBF0F34717BA32678 /* StructuredResultParser.swift */,
@@ -545,6 +548,7 @@
 				58A04A0894A5DDD3F27182A3 /* TokenCounter.swift in Sources */,
 				A1B2C3D4E5F60718293A4B5C /* FollowUpRequest.swift in Sources */,
 				A1B2C3D4E5F60718293A4B5E /* FollowUpComposerView.swift in Sources */,
+				A1B2C3D4E5F60718293A4B610 /* SpeechActClassifier.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
