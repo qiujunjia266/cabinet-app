@@ -75,7 +75,7 @@ enum DisagreementHeuristic {
             disagreements: [draft],
             summons: summons,
             converged: false,
-            hostNote: "主持人输出解析失败，已启用本地确定性分歧识别与点名。"
+            hostNote: "主持人本轮输出未能解析，已启用本地确定性分歧识别与点名（重复分歧已自动合并）。"
         )
     }
 
