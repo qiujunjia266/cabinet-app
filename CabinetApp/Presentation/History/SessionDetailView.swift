@@ -2,6 +2,7 @@ import SwiftUI
 
 struct SessionDetailView: View {
     @Environment(AppContainer.self) private var container
+    @Environment(AppRouter.self) private var router
     @Environment(\.dismiss) private var dismiss
     let sessionID: UUID
     @State private var snapshot: SessionSnapshot?
@@ -42,6 +43,47 @@ struct SessionDetailView: View {
                         if let result = localResult ?? snapshot.result {
                             StructuredResultView(result: result) { updated in
                                 localResult = updated
+                            }
+                        }
+
+                        Button {
+                            router.presentLive(sessionID: sessionID)
+                        } label: {
+                            HStack {
+                                Image(systemName: "plus.bubble")
+                                Text("对同一问题继续讨论 / 指定角色二次辩论")
+                                    .fontWeight(.semibold)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding()
+                            .background(Theme.accent, in: RoundedRectangle(cornerRadius: Theme.radiusMedium))
+                            .foregroundStyle(.white)
+                        }
+
+                        if !snapshot.followUps.isEmpty {
+                            VStack(alignment: .leading, spacing: Theme.spacingTight) {
+                                Text("追问与二次辩论记录（\(snapshot.followUps.count)）").font(Theme.sectionTitle)
+                                ForEach(snapshot.followUps) { item in
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        HStack {
+                                            Text(modeTitle(item.mode)).font(.subheadline.weight(.semibold))
+                                            Spacer()
+                                            Text("R\(item.startRound)–R\(item.endRound)")
+                                                .font(Theme.caption2)
+                                                .foregroundStyle(Theme.secondaryText)
+                                        }
+                                        if !item.targetMemberNames.isEmpty {
+                                            Text("点名：\(item.targetMemberNames.joined(separator: "、"))")
+                                                .font(Theme.caption)
+                                                .foregroundStyle(Theme.info)
+                                        }
+                                        if !item.text.isEmpty {
+                                            Text(item.text).font(Theme.caption).textSelection(.enabled)
+                                        }
+                                    }
+                                    .padding()
+                                    .background(Theme.card, in: RoundedRectangle(cornerRadius: Theme.radiusSmall))
+                                }
                             }
                         }
 
@@ -112,6 +154,14 @@ struct SessionDetailView: View {
             }
         }
         .task { await load() }
+    }
+
+    private func modeTitle(_ mode: FollowUpMode) -> String {
+        switch mode {
+        case .question: return "继续追问"
+        case .debate: return "指定角色二次辩论"
+        case .challenge: return "指定角色补充质询"
+        }
     }
 
     private func load() async {
