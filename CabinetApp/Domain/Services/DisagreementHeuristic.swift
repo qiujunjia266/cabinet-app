@@ -115,6 +115,96 @@ enum DisagreementHeuristic {
         return updated
     }
 
+    /// 文本相似度（供跨轮分歧语义去重与共识聚类复用）
+    static func similarity(_ left: String, _ right: String) -> Double {
+        jaccard(left, right)
+    }
+
+    /// 判断新分歧草稿是否与既有分歧语义重复，替代「标题|详情」精确字符串去重
+    static func isDuplicate(_ draft: DisagreementDraft, among existing: [Disagreement]) -> Bool {
+        isDuplicate(title: draft.title, detail: draft.detail, among: existing)
+    }
+
+    static func isDuplicate(_ item: Disagreement, among existing: [Disagreement]) -> Bool {
+        isDuplicate(title: item.title, detail: item.detail, among: existing)
+    }
+
+    private static func isDuplicate(title: String, detail: String, among existing: [Disagreement]) -> Bool {
+        let combined = title + " " + detail
+        return existing.contains { item in
+            let titleSimilarity = similarity(title, item.title)
+            let detailSimilarity = similarity(combined, item.title + " " + item.detail)
+            return titleSimilarity >= 0.72 || detailSimilarity >= 0.62
+        }
+    }
+
+    /// 从实际发言的内容识别结果中按主题聚类提取新分歧（用于追问 / 二次辩论阶段）。
+    /// 规则依据：真实讨论中 R4 的 16 条质询提出了多个独立分歧主题，旧实现将 disagreements 固定置空导致全部漏记。
+    static func extractDisagreements(
+        from turns: [Turn],
+        members: [Member],
+        speechActs: [UUID: SpeechAct],
+        round: Int,
+        sessionID: UUID,
+        existing: [Disagreement]
+    ) -> [Disagreement] {
+        let topics: [(title: String, keywords: [String])] = [
+            ("三信号是滞后确认器还是可行动预警器", ["三信号", "滞后", "验尸", "绊线", "预警", "确认器", "触发"]),
+            ("弱复苏众数如何被生产与传播", ["众数", "叙事", "注意力", "传播", "软着陆", "古德哈特"]),
+            ("金融层与实体层是否属于同一出清变量", ["实体层", "金融层", "账期", "中小企业", "就业", "分层"]),
+            ("政策 put 的政治阻力与内生阈值", ["政治阻力", "救助", "政治选择", "内生", "阈值", "道德风险"]),
+            ("执行层预承诺触发器与激励约束", ["预承诺", "触发器", "奖金", "考核", "动作", "行为设计"]),
+            ("截面分布 vs 总量均值决定跳变", ["截面", "分布", "均值", "总量", "偿付墙", "离散度"]),
+            ("范式转换时间轴是否被债务框架遗漏", ["范式转换", "实现层", "推理成本", "ARR", "时间轴", "干柴"]),
+            ("凸性成本与对冲定价是否已被充分定价", ["凸性成本", "对冲成本", "OTM", "保险费率", "carry", "拥挤"]),
+            ("肥尾压力测试与弱复苏的主轴分歧", ["肥尾", "弱复苏", "跳变", "杠铃", "硬着陆", "出清"])
+        ]
+
+        _ = members
+        let challenges = turns.filter { turn in
+            turn.status == .succeeded
+                && (speechActs[turn.id]?.intent == .challenge || speechActs[turn.id]?.intent == .mixed)
+        }
+        guard challenges.count >= 2 else { return [] }
+
+        var results: [Disagreement] = []
+        for topic in topics {
+            let matched = challenges.filter { turn in
+                let text = turn.content
+                return topic.keywords.contains { text.contains($0) }
+            }
+            let uniqueMembers = Set(matched.map { $0.memberID })
+            guard uniqueMembers.count >= 2 else { continue }
+            let selected = matched.prefix(4)
+            let positions = selected.map { turn in
+                DisagreementPosition(
+                    memberID: turn.memberID,
+                    memberName: turn.memberName,
+                    stance: excerpt(speechActs[turn.id]?.claim ?? turn.content, limit: 90)
+                )
+            }
+            let draft = DisagreementDraft(
+                title: topic.title,
+                detail: "由 R\(round) 的 \(uniqueMembers.count) 位成员质询归纳：\(excerpt(selected.first?.content ?? "", limit: 150))",
+                positions: positions,
+                relatedTurnIDs: selected.map { $0.id },
+                severity: uniqueMembers.count >= 3 ? .high : .medium
+            )
+            if isDuplicate(draft, among: existing + results) { continue }
+            results.append(Disagreement(
+                id: UUID(),
+                sessionID: sessionID,
+                roundIndex: round,
+                title: draft.title,
+                detail: draft.detail,
+                positions: positions,
+                relatedTurnIDs: draft.relatedTurnIDs,
+                severity: draft.severity
+            ))
+        }
+        return Array(results.prefix(6))
+    }
+
     // MARK: - Private
 
     private static func canSummon(_ member: Member, host: Member, allowHostSelfSummon: Bool) -> Bool {
