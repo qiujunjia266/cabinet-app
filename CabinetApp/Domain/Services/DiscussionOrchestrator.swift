@@ -119,6 +119,7 @@ actor DiscussionOrchestrator {
 
         var turns: [Turn] = []
         var disagreements: [Disagreement] = []
+        var seenDisagreementKeys: Set<String> = []
         var usage = UsageTotals()
         var summonCount: [UUID: Int] = [:]
         var lastRole: [UUID: SummonMode] = [:]
@@ -184,7 +185,7 @@ actor DiscussionOrchestrator {
             \(transcript)
             """
 
-            let directionText: String
+            var directionText: String
             do {
                 directionText = try await callHost(
                     provider: Self.resolveProvider(for: host, providers: providers),
@@ -193,7 +194,7 @@ actor DiscussionOrchestrator {
                     systemPrompt: hostSystemPrompt,
                     userPrompt: hostUserPrompt,
                     temperature: 0.3,
-                    maxTokens: 1600,
+                    maxTokens: 3072,
                     expectsJSON: true
                 )
             } catch let error as NetworkError {
@@ -206,7 +207,31 @@ actor DiscussionOrchestrator {
                 directionText = ""
             }
 
-            let rawDirection = directionText.isEmpty ? nil : parseDirection(directionText)
+            var rawDirection = directionText.isEmpty ? nil : parseDirection(directionText)
+            if rawDirection == nil && !directionText.isEmpty {
+                let retryPrompt = hostSystemPrompt
+                    + "\n\n重要：上一次输出未能解析。请重新输出简短、完整、可解析的 JSON：disagreements 最多 1 条、summons 最多 2 条，relatedTurnIDs 可为 []，所有字段必须齐全，UUID 必须原样复制白名单。"
+                do {
+                    let retryText = try await callHost(
+                        provider: Self.resolveProvider(for: host, providers: providers),
+                        host: host,
+                        config: config,
+                        systemPrompt: retryPrompt,
+                        userPrompt: hostUserPrompt,
+                        temperature: 0.1,
+                        maxTokens: 3072,
+                        expectsJSON: true
+                    )
+                    rawDirection = parseDirection(retryText)
+                } catch let error as NetworkError {
+                    if case .unauthorized = error,
+                       let provider = Self.resolveProvider(for: host, providers: providers) {
+                        vault.invalidate(account: provider.keychainAccount)
+                    }
+                } catch {
+                    // 交给本地确定性兜底
+                }
+            }
             let fallback = rawDirection == nil
             let baseDirection = rawDirection ?? DisagreementHeuristic.fallbackDirection(
                 sessionID: sessionID,
@@ -248,13 +273,16 @@ actor DiscussionOrchestrator {
                 eligibleMembers: participants
             )
 
-            disagreements.append(contentsOf: roundDisagreements)
-            try? await writer.replaceDisagreements(roundDisagreements, for: sessionID, round: round)
-            box.yield(.disagreementsIdentified(roundDisagreements))
+            let uniqueRoundDisagreements = roundDisagreements.filter { item in
+                seenDisagreementKeys.insert("\(item.title)|\(item.detail)").inserted
+            }
+            disagreements.append(contentsOf: uniqueRoundDisagreements)
+            try? await writer.replaceDisagreements(uniqueRoundDisagreements, for: sessionID, round: round)
+            box.yield(.disagreementsIdentified(uniqueRoundDisagreements))
             box.yield(.hostDirective(direction.hostNote))
 
             if direction.converged || direction.summons.isEmpty {
-                if roundDisagreements.isEmpty {
+                if uniqueRoundDisagreements.isEmpty {
                     consecutiveEmptyRounds += 1
                     if consecutiveEmptyRounds >= 2 { break }
                 } else {
@@ -710,20 +738,100 @@ actor DiscussionOrchestrator {
 
     private func parseDirection(_ text: String) -> HostDirection? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let fenced = JSONRepair.fencedJSON(from: text)
-        let balanced = JSONRepair.balancedBraceJSON(from: text)
+        let fenced = JSONRepair.fencedJSON(from: text) ?? ""
+        let balanced = JSONRepair.balancedBraceJSON(from: text) ?? ""
         let candidates = [
             trimmed,
-            fenced ?? "",
-            balanced ?? "",
-            JSONRepair.repaired(balanced ?? fenced ?? trimmed)
+            fenced,
+            balanced,
+            JSONRepair.repaired(balanced.isEmpty ? (fenced.isEmpty ? trimmed : fenced) : balanced),
+            recoveredDirectionJSON(from: trimmed)
         ]
         for candidate in candidates {
             guard !candidate.isEmpty, let data = candidate.data(using: .utf8),
-                  let direction = try? JSONDecoder().decode(HostDirection.self, from: data) else { continue }
+                  let object = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any],
+                  let direction = hostDirection(from: object) else { continue }
             return direction
         }
         return nil
+    }
+
+    /// 逐字段宽松解析，避免单个非法 UUID 或缺失可选字段导致整包解码失败
+    private func hostDirection(from object: [String: Any]) -> HostDirection? {
+        let converged = (object["converged"] as? Bool) ?? false
+        let hostNote = Self.cleanString(object["hostNote"])
+        let disagreements: [DisagreementDraft] = (object["disagreements"] as? [Any] ?? []).compactMap { raw in
+            guard let item = raw as? [String: Any],
+                  let title = Self.cleanString(item["title"]),
+                  let detail = Self.cleanString(item["detail"]) else { return nil }
+            let severity = DisagreementSeverity(rawValue: Self.cleanString(item["severity"]) ?? "") ?? .medium
+            let positions: [DisagreementPosition] = (item["positions"] as? [Any] ?? []).compactMap { rawPos in
+                guard let pos = rawPos as? [String: Any],
+                      let idText = Self.cleanString(pos["memberID"]),
+                      let id = UUID(uuidString: idText) else { return nil }
+                return DisagreementPosition(
+                    memberID: id,
+                    memberName: Self.cleanString(pos["memberName"]) ?? "",
+                    stance: Self.cleanString(pos["stance"]) ?? ""
+                )
+            }
+            let turnIDs: [UUID] = (item["relatedTurnIDs"] as? [Any] ?? []).compactMap {
+                Self.cleanString($0).flatMap(UUID.init(uuidString:))
+            }
+            return DisagreementDraft(
+                title: title,
+                detail: detail,
+                positions: positions,
+                relatedTurnIDs: turnIDs,
+                severity: severity
+            )
+        }
+        let summons: [Summon] = (object["summons"] as? [Any] ?? []).compactMap { raw in
+            guard let item = raw as? [String: Any],
+                  let idText = Self.cleanString(item["memberID"]),
+                  let id = UUID(uuidString: idText) else { return nil }
+            let mode = SummonMode(rawValue: Self.cleanString(item["mode"]) ?? "") ?? .challenge
+            let target = Self.cleanString(item["targetMemberID"]).flatMap(UUID.init(uuidString:))
+            let index = (item["aboutDisagreementIndex"] as? NSNumber)?.intValue
+            return Summon(
+                memberID: id,
+                mode: mode,
+                targetMemberID: target,
+                aboutDisagreementIndex: index,
+                instruction: Self.cleanString(item["instruction"]) ?? "请围绕分歧明确立场与依据。"
+            )
+        }
+        guard converged || !disagreements.isEmpty || !summons.isEmpty else { return nil }
+        return HostDirection(
+            disagreements: disagreements,
+            summons: summons,
+            converged: converged,
+            hostNote: hostNote
+        )
+    }
+
+    private static func cleanString(_ value: Any?) -> String? {
+        guard let text = value as? String else { return nil }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    /// 输出被截断时补全数组与对象括号，尽量恢复可解析片段
+    private func recoveredDirectionJSON(from text: String) -> String {
+        var output = JSONRepair.repaired(text)
+        for key in ["disagreements", "summons"] {
+            let opens = output.components(separatedBy: "\"\(key)\"").count - 1
+            let closes = output.components(separatedBy: "]").count - 1
+            if closes < opens {
+                output.append(String(repeating: "]", count: opens - closes))
+            }
+        }
+        let openBraces = output.components(separatedBy: "{").count - 1
+        let closeBraces = output.components(separatedBy: "}").count - 1
+        if closeBraces < openBraces {
+            output.append(String(repeating: "}", count: openBraces - closeBraces))
+        }
+        return output
     }
 
     // MARK: - Transcript & Prompts
