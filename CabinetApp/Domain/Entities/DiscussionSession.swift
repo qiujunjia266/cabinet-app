@@ -4,6 +4,7 @@ enum DiscussionPhase: String, Codable, Sendable, Equatable {
     case initial
     case inquiry
     case summary
+    case followUp
     case done
 }
 
@@ -50,4 +51,5 @@ struct SessionSnapshot: Identifiable, Codable, Sendable, Equatable {
     var disagreements: [Disagreement]
     var result: StructuredResult?
     var usage: UsageTotals
+    var followUps: [FollowUpRecord] = []
 }
