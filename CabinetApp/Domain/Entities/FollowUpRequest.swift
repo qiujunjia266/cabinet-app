@@ -7,6 +7,13 @@ enum FollowUpMode: String, Codable, Sendable, Equatable {
     case challenge     // 指定角色补充质询 / 补充发言
 }
 
+/// 追问结果的处置意图：区分「新开一轮质疑」与「对既有未闭环质疑逐条收尾」。
+enum FollowUpOutcomeIntent: String, Sendable, Equatable {
+    case newRound
+    case closeUnresolved
+    case closeSpecific
+}
+
 struct FollowUpRequest: Sendable, Equatable {
     var mode: FollowUpMode
     var targetMemberIDs: [UUID]
@@ -15,6 +22,34 @@ struct FollowUpRequest: Sendable, Equatable {
 
     var trimmedText: String {
         text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// 从用户指令中提取 [T短ID]（统一大写），用于定向收尾指定质疑。
+    var referencedChallengeShortIDs: [String] {
+        guard let regex = try? NSRegularExpression(pattern: "\\[T([0-9A-Fa-f]{6})\\]") else { return [] }
+        let ns = trimmedText as NSString
+        let matches = regex.matches(in: trimmedText, range: NSRange(location: 0, length: ns.length))
+        var result: [String] = []
+        for match in matches where match.numberOfRanges > 1 {
+            let id = ns.substring(with: match.range(at: 1)).uppercased()
+            if !result.contains(id) { result.append(id) }
+        }
+        return result
+    }
+
+    /// 识别用户是否要求对既有未闭环质疑收尾，而非发起新一轮质疑。
+    var outcomeIntent: FollowUpOutcomeIntent {
+        let closingWords = [
+            "收尾", "收口", "收束", "闭环", "闭关", "结案",
+            "未闭环", "未闭关", "逐条回应", "正面回应", "回应未"
+        ]
+        guard closingWords.contains(where: { trimmedText.contains($0) }) else {
+            return .newRound
+        }
+        if !referencedChallengeShortIDs.isEmpty || !targetMemberIDs.isEmpty {
+            return .closeSpecific
+        }
+        return .closeUnresolved
     }
 }
 
