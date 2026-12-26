@@ -129,4 +129,63 @@ enum MemberPromptBuilder {
         confidence 取值 0.0~1.0。所有内容必须来自实际发言，不得虚构未出现的论据。
         """
     }
+
+    /// 追问 / 二次讨论阶段：主持人只负责补充点名与识别新分歧，用户点名的角色必须全部保留
+    static func followUpDirectionPrompt(
+        members: [Member],
+        baseQuestion: String,
+        userFollowUp: String,
+        priorConclusion: String,
+        lockedMemberIDs: [UUID]
+    ) -> String {
+        let whitelist = members.map { "- \($0.id.uuidString) : \($0.name)" }.joined(separator: "\n")
+        let lockedSection = lockedMemberIDs.isEmpty
+            ? ""
+            : "\n\n用户已明确点名的成员（summons 中必须全部包含，不得删减或替换）：\n"
+                + lockedMemberIDs.compactMap { id in members.first(where: { $0.id == id }).map { "- \($0.name) (\(id.uuidString))" } }
+                    .joined(separator: "\n") + "\n"
+        return """
+        你是本场内阁讨论的主持人。用户正在围绕同一问题继续追问，要求展开二次辩论或补充质询。
+        必须严格输出一个 JSON 对象，不要输出解释文字或 Markdown 围栏。
+
+        原始问题：\(baseQuestion)
+        用户的追问 / 指令：\(userFollowUp.isEmpty ? "（未填写，请围绕原问题与结论中最关键的分歧继续推进）" : userFollowUp)
+        上一版结构化结论：
+        \(priorConclusion)
+
+        参与成员 UUID 白名单（memberID / targetMemberID 必须来自此列表，禁止编造 UUID）：
+        \(whitelist)
+
+        JSON Schema：
+        {
+          "disagreements": [
+            {
+              "title": "新分歧标题",
+              "detail": "分歧实质",
+              "positions": [{"memberID": "白名单UUID", "memberName": "成员名", "stance": "立场摘要"}],
+              "relatedTurnIDs": ["相关发言的完整UUID"],
+              "severity": "high|medium|low"
+            }
+          ],
+          "summons": [
+            {
+              "memberID": "被点名成员UUID",
+              "mode": "challenge|response",
+              "targetMemberID": "质询或被回应的对象UUID（可为 null）",
+              "aboutDisagreementIndex": 0,
+              "instruction": "给该成员的具体指令"
+            }
+          ],
+          "converged": false,
+          "hostNote": "主持人阶段小结（可选）"
+        }
+        规则：
+        - 本轮是新讨论而非收尾，converged 必须为 false，summons 不得为空。
+        - 除用户已点名成员外，最多再补充 1~2 名成员，优先选此前立场对立或未充分发言者。
+        - 点名不得自指（memberID == targetMemberID）；用户明确点名主持人时允许主持人以成员身份发言。
+        - 优先输出最关键的 1~2 条新分歧，relatedTurnIDs 若记不全可输出 []。
+        - JSON 必须完整闭合，不要围栏或说明文字。
+        \(lockedSection)
+        """
+    }
 }
