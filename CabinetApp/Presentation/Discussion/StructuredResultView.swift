@@ -3,6 +3,7 @@ import SwiftUI
 struct StructuredResultView: View {
     let result: StructuredResult
     let onReparse: (StructuredResult) -> Void
+    var onFollowUp: (() -> Void)? = nil
     @State private var showRaw = false
 
     var body: some View {
@@ -41,6 +42,22 @@ struct StructuredResultView: View {
                     .textSelection(.enabled)
             }
             .font(Theme.caption)
+
+            if let onFollowUp {
+                Button {
+                    onFollowUp()
+                } label: {
+                    HStack {
+                        Image(systemName: "plus.bubble")
+                        Text("对结论继续追问 / 指定角色二次辩论")
+                            .font(Theme.caption.weight(.semibold))
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 10)
+                    .background(Theme.accent.opacity(0.10), in: RoundedRectangle(cornerRadius: Theme.radiusSmall))
+                }
+                .buttonStyle(.plain)
+            }
         }
         .padding()
         .background(Theme.card, in: RoundedRectangle(cornerRadius: Theme.radiusMedium))
