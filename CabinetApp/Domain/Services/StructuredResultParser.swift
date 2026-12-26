@@ -27,7 +27,9 @@ enum StructuredResultParser {
             return sectioned
         }
         return StructuredResult(
-            finalConclusion: trimmed.isEmpty ? "主持人未返回可解析结论。" : trimmed,
+            finalConclusion: trimmed.isEmpty
+                ? "主持人汇总服务暂未返回可解析内容，请结合本场实际发言与分歧记录复核。"
+                : trimmed,
             consensus: [],
             keyDisagreements: [],
             reasoningBasis: [],
