@@ -23,6 +23,7 @@ struct StatusBadge: View {
                 case .initial: return "初轮分析"
                 case .inquiry: return "多轮质询"
                 case .summary: return "结构化汇总"
+                case .followUp: return "追问/二次辩论"
                 case .done: return "结束"
                 }
             case .parseStrategy(let value):
