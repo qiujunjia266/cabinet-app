@@ -881,6 +881,7 @@ actor DiscussionOrchestrator {
             state = await runClosureRounds(
                 sessionID: sessionID,
                 baseQuestion: baseQuestion,
+                host: host,
                 participants: participants,
                 providers: providers,
                 config: config,
@@ -984,6 +985,7 @@ actor DiscussionOrchestrator {
             state = await runClosureRounds(
                 sessionID: sessionID,
                 baseQuestion: baseQuestion,
+                host: host,
                 participants: participants,
                 providers: providers,
                 config: config,
@@ -1034,6 +1036,7 @@ actor DiscussionOrchestrator {
     private func runClosureRounds(
         sessionID: UUID,
         baseQuestion: String,
+        host: Member,
         participants: [Member],
         providers: [ProviderConfig],
         config: DiscussionConfig,
