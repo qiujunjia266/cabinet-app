@@ -33,6 +33,15 @@ enum DiscussionExporter {
             let parseStrategy: String
         }
 
+        struct ExportFollowUp: Codable, Sendable {
+            let createdAt: Date
+            let mode: String
+            let targetMemberNames: [String]
+            let text: String
+            let startRound: Int
+            let endRound: Int
+        }
+
         let title: String
         let question: String
         let createdAt: Date
@@ -43,6 +52,7 @@ enum DiscussionExporter {
         let turns: [ExportTurn]
         let disagreements: [ExportDisagreement]
         let result: ExportResult?
+        let followUps: [ExportFollowUp]
     }
 
     static func makeDocument(from snapshot: SessionSnapshot) -> ExportDocument {
@@ -85,6 +95,16 @@ enum DiscussionExporter {
                     risksAndOpenQuestions: $0.risksAndOpenQuestions,
                     confidence: $0.confidence,
                     parseStrategy: $0.parseStrategy.rawValue
+                )
+            },
+            followUps: snapshot.followUps.map {
+                ExportDocument.ExportFollowUp(
+                    createdAt: $0.createdAt,
+                    mode: $0.mode.rawValue,
+                    targetMemberNames: $0.targetMemberNames,
+                    text: $0.text,
+                    startRound: $0.startRound,
+                    endRound: $0.endRound
                 )
             }
         )
@@ -136,6 +156,27 @@ enum DiscussionExporter {
                 lines += ["", "置信度：\(String(format: "%.2f", confidence))（解析策略：\(result.parseStrategy.rawValue)）"]
             }
             lines.append("")
+        }
+
+        if !snapshot.followUps.isEmpty {
+            lines += ["## 追问与二次辩论记录", ""]
+            for item in snapshot.followUps {
+                let modeName: String
+                switch item.mode {
+                case .question: modeName = "继续追问"
+                case .debate: modeName = "指定角色二次辩论"
+                case .challenge: modeName = "指定角色补充质询"
+                }
+                lines.append("### \(modeName)（R\(item.startRound)–R\(item.endRound)，\(DateFormatting.string(from: item.createdAt))）")
+                lines.append("")
+                if !item.targetMemberNames.isEmpty {
+                    lines.append("- 点名角色：\(item.targetMemberNames.joined(separator: "、"))")
+                }
+                if !item.text.isEmpty {
+                    lines.append("- 用户追问 / 指令：\(item.text)")
+                }
+                lines.append("")
+            }
         }
 
         if !snapshot.disagreements.isEmpty {
