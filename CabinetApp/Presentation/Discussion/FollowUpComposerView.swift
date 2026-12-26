@@ -11,6 +11,8 @@ struct FollowUpComposerView: View {
     @State private var selectedMemberIDs: Set<UUID> = []
     @State private var text: String = ""
     @State private var members: [Member] = []
+    @State private var providers: [ProviderConfig] = []
+    @State private var unresolvedCount: Int = 0
     @State private var showConclusion = false
 
     private let quickPrompts = [
@@ -67,6 +69,14 @@ struct FollowUpComposerView: View {
                         Text(modeDescription)
                             .font(Theme.caption)
                             .foregroundStyle(Theme.secondaryText)
+                        Text("当前未闭环质疑：\(unresolvedCount) 条；输入含「收尾 / 未闭环 / 逐条回应」将执行逐条回应而非新增质疑。")
+                            .font(Theme.caption)
+                            .foregroundStyle(Theme.info)
+                        if !closureHint.isEmpty {
+                            Text(closureHint)
+                                .font(Theme.caption.weight(.medium))
+                                .foregroundStyle(Theme.accent)
+                        }
                     }
 
                     VStack(alignment: .leading, spacing: 8) {
@@ -152,14 +162,22 @@ struct FollowUpComposerView: View {
                         Text(error).font(Theme.caption).foregroundStyle(Theme.warning)
                     }
 
+                    if !membersMissingKey.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(missingKeyMessage)
+                                .font(Theme.caption)
+                                .foregroundStyle(Theme.warning)
+                            Button("排除缺 Key 成员") {
+                                selectedMemberIDs.subtract(membersMissingKey.map { $0.id })
+                            }
+                            .font(Theme.caption)
+                        }
+                        .padding()
+                        .background(Theme.warning.opacity(0.08), in: RoundedRectangle(cornerRadius: Theme.radiusSmall))
+                    }
+
                     Button {
-                        let request = FollowUpRequest(
-                            mode: mode,
-                            targetMemberIDs: members.filter { selectedMemberIDs.contains($0.id) }.map { $0.id },
-                            text: text,
-                            priorConclusion: session.result?.finalConclusion
-                        )
-                        onStart(request)
+                        onStart(draftRequest)
                         dismiss()
                     } label: {
                         Text("发起本轮讨论")
@@ -185,11 +203,65 @@ struct FollowUpComposerView: View {
                 let allowed = Set(session.participantIDs)
                 members = all.filter { allowed.contains($0.id) || $0.id == session.hostMemberID }
                     .sorted { $0.sortOrder < $1.sortOrder }
+                providers = (try? await container.providerRepository.fetchAll()) ?? []
+                unresolvedCount = DiscussionOrchestrator.challengeLedger(from: session.turns)
+                    .filter { !$0.isClosed }.count
             }
             .onChange(of: mode) { _, newValue in
                 if newValue == .question { selectedMemberIDs.removeAll() }
             }
         }
+    }
+
+    private var draftRequest: FollowUpRequest {
+        FollowUpRequest(
+            mode: mode,
+            targetMemberIDs: members.filter { selectedMemberIDs.contains($0.id) }.map { $0.id },
+            text: text,
+            priorConclusion: session.result?.finalConclusion
+        )
+    }
+
+    private var isClosureIntent: Bool {
+        let intent = draftRequest.outcomeIntent
+        return intent == .closeUnresolved || intent == .closeSpecific
+    }
+
+    private var closureHint: String {
+        switch draftRequest.outcomeIntent {
+        case .closeUnresolved:
+            return "将执行收尾：对全部未闭环质疑逐条正面回应，而非新增质疑。"
+        case .closeSpecific:
+            return "将执行定向收尾：仅对指定成员或 [T短ID] 引用的未闭环质疑逐条回应，而非新增质疑。"
+        case .newRound:
+            return ""
+        }
+    }
+
+    /// 与编排器一致的服务解析规则：优先 member.binding.providerID，否则取首个 provider
+    private func resolvedProvider(for member: Member) -> ProviderConfig? {
+        if let preferredID = member.binding.providerID,
+           let match = providers.first(where: { $0.id == preferredID }) {
+            return match
+        }
+        return providers.first
+    }
+
+    private var membersMissingKey: [Member] {
+        let relevant = (isClosureIntent && selectedMemberIDs.isEmpty)
+            ? members
+            : members.filter { selectedMemberIDs.contains($0.id) }
+        return relevant.filter { member in
+            guard let provider = resolvedProvider(for: member) else { return true }
+            return !container.vault.containsSecret(for: provider.keychainAccount)
+        }
+    }
+
+    private var missingKeyMessage: String {
+        guard !membersMissingKey.isEmpty else { return "" }
+        let services = Array(Set(membersMissingKey.compactMap { resolvedProvider(for: $0)?.name })).sorted()
+        let names = membersMissingKey.map { $0.name }.joined(separator: "、")
+        return "以下服务尚未配置 API Key：\(services.isEmpty ? "未配置服务" : services.joined(separator: "、"))；缺失成员（\(names)）将记为失败发言，对应质疑会被标注为阻断。"
     }
 
     private var modeDescription: String {
