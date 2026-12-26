@@ -85,6 +85,8 @@ enum JSONRepair {
             }
         }
 
+        if inString { output.append("\"") }
+
         let regex = try? NSRegularExpression(pattern: ",(\\s*[}\\]])")
         let range = NSRange(output.startIndex..<output.endIndex, in: output)
         return regex?.stringByReplacingMatches(in: output, range: range, withTemplate: "$1") ?? output
