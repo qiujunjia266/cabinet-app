@@ -20,6 +20,20 @@ enum DiscussionExporter {
             let addressedMemberNames: [String]
             let referencedTurnIDs: [String]
             let declaresConclusionUpdate: Bool
+            let evidencePointCount: Int
+        }
+
+        struct ExportClosureEntry: Codable, Sendable {
+            let shortID: String
+            let roundIndex: Int
+            let challengerName: String
+            let targetScope: String
+            let targetName: String
+            let requiredResponderNames: [String]
+            let respondedByMemberNames: [String]
+            let isClosed: Bool
+            let blockedReason: String?
+            let forcedAttempts: Int
         }
 
         struct ExportDisagreement: Codable, Sendable {
@@ -58,6 +72,7 @@ enum DiscussionExporter {
         let roundsConfigured: Int
         let turns: [ExportTurn]
         let disagreements: [ExportDisagreement]
+        let closureLedger: [ExportClosureEntry]
         let result: ExportResult?
         let followUps: [ExportFollowUp]
     }
@@ -68,6 +83,7 @@ enum DiscussionExporter {
             uniquingKeysWith: { first, _ in first }
         )
         let speechActs = SpeechActClassifier.classifyAll(turns: snapshot.turns, nameByID: nameByID)
+        let ledger = DiscussionOrchestrator.challengeLedger(from: snapshot.turns)
         return ExportDocument(
             title: snapshot.title,
             question: snapshot.question,
@@ -94,7 +110,8 @@ enum DiscussionExporter {
                     targetMemberNames: (act?.mentionedMemberIDs ?? []).compactMap { nameByID[$0] },
                     addressedMemberNames: (act?.addressedChallengerIDs ?? []).compactMap { nameByID[$0] },
                     referencedTurnIDs: (act?.referencedTurnIDs ?? []).map { "T\(DateFormatting.shortID($0))" },
-                    declaresConclusionUpdate: act?.declaresConclusionUpdate ?? false
+                    declaresConclusionUpdate: act?.declaresConclusionUpdate ?? false,
+                    evidencePointCount: act?.evidencePoints.count ?? 0
                 )
             },
             disagreements: snapshot.disagreements.map {
@@ -104,6 +121,20 @@ enum DiscussionExporter {
                     severity: $0.severity.rawValue,
                     positions: $0.positions.map { "\($0.memberName)：\($0.stance)" },
                     relatedTurnIDs: $0.relatedTurnIDs.map { "T\(DateFormatting.shortID($0))" }
+                )
+            },
+            closureLedger: ledger.map { entry in
+                ExportDocument.ExportClosureEntry(
+                    shortID: "T\(DateFormatting.shortID(entry.turnID))",
+                    roundIndex: entry.roundIndex,
+                    challengerName: entry.challengerName,
+                    targetScope: entry.targetScope.rawValue,
+                    targetName: entry.targetName,
+                    requiredResponderNames: entry.requiredResponders.compactMap { nameByID[$0] },
+                    respondedByMemberNames: entry.respondedByMemberIDs.compactMap { nameByID[$0] },
+                    isClosed: entry.isClosed,
+                    blockedReason: entry.blockedReason,
+                    forcedAttempts: entry.forcedAttempts
                 )
             },
             result: snapshot.result.map {
@@ -217,12 +248,35 @@ enum DiscussionExporter {
             }
         }
 
+        // 单次分类：复用 document 结果，避免主线程二次 classifyAll
         let document = makeDocument(from: snapshot)
-        let nameByID = Dictionary(
-            snapshot.turns.map { ($0.memberID, $0.memberName) },
-            uniquingKeysWith: { first, _ in first }
-        )
-        let speechActs = SpeechActClassifier.classifyAll(turns: snapshot.turns, nameByID: nameByID)
+
+        let closedCount = document.closureLedger.filter { $0.isClosed }.count
+        let unresolvedCount = document.closureLedger.count - closedCount
+        lines += [
+            "## 质疑闭环账本",
+            "",
+            "- 质疑总数：\(document.closureLedger.count)（已闭环 \(closedCount) 条、未闭环 \(unresolvedCount) 条）",
+            ""
+        ]
+        if document.closureLedger.isEmpty {
+            lines += ["（本场未登记质疑）", ""]
+        } else {
+            for entry in document.closureLedger {
+                let line = "- [\(entry.shortID)] R\(entry.roundIndex) \(entry.challengerName) → \(entry.targetName)"
+                    + "［范围：\(entry.targetScope)］"
+                    + "；需回应：\(entry.requiredResponderNames.isEmpty ? "未指明" : entry.requiredResponderNames.joined(separator: "、"))"
+                    + "；已回应：\(entry.respondedByMemberNames.isEmpty ? "无" : entry.respondedByMemberNames.joined(separator: "、"))"
+                    + "；是否闭环：\(entry.isClosed ? "是" : "否")"
+                    + "；强制补位：\(entry.forcedAttempts) 次"
+                lines.append(line)
+                if let reason = entry.blockedReason {
+                    lines.append("  - 阻断原因：\(reason)（非回避）")
+                }
+            }
+            lines.append("")
+        }
+
         lines += ["## 全部发言（调度标签 / 内容识别 / 质疑与回应对象）", ""]
         for exportTurn in document.turns {
             lines.append("### [T\(DateFormatting.shortID(exportTurn.id))] \(exportTurn.memberName) · R\(exportTurn.roundIndex) · 调度=\(exportTurn.kind) · 识别=\(exportTurn.detectedIntent)")
@@ -240,8 +294,8 @@ enum DiscussionExporter {
             if exportTurn.declaresConclusionUpdate {
                 meta += "；声明结论变化"
             }
-            if let act = speechActs[exportTurn.id], !act.evidencePoints.isEmpty {
-                meta += "；可检验依据 \(act.evidencePoints.count) 条"
+            if exportTurn.evidencePointCount > 0 {
+                meta += "；可检验依据 \(exportTurn.evidencePointCount) 条"
             }
             lines.append(meta)
             lines.append("")
