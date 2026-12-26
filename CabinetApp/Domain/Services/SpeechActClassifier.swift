@@ -17,14 +17,24 @@ enum TargetScope: String, Codable, Sendable, Equatable {
     case unspecified        // 未指明对象
 }
 
+/// 结论变化方向：区分「明确声明不翻转」与「实质修正 / 翻转」，避免把否定措辞混计为结论变化。
+enum ConclusionChangeDirection: String, Codable, Sendable, Equatable {
+    case none
+    case noFlip
+    case conditional
+    case flip
+}
+
 struct SpeechAct: Sendable, Equatable {
     let turnID: UUID
     let intent: SpeechIntent
     let targetScope: TargetScope
     let mentionedMemberIDs: [UUID]
     let addressedChallengerIDs: [UUID]
+    let addressedChallengeIDs: [UUID]
     let referencedTurnIDs: [UUID]
     let declaresConclusionUpdate: Bool
+    let conclusionChangeDirection: ConclusionChangeDirection
     let conclusionUpdateText: String?
     let evidencePoints: [String]
     let riskPoints: [String]
@@ -60,10 +70,24 @@ enum SpeechActClassifier {
         "质疑成立", "承认质疑", "回应质疑", "此前提已三重受击"
     ]
 
+    /// 实质结论变化措辞；「结论不翻转 / 不推翻」等否定措辞不在此列，另由 conclusionChangeDirection 单独判定
     private static let conclusionUpdateMarkers: [String] = [
-        "结论不翻转", "结论必须修正", "结论不是修正", "结论不是微调",
+        "结论必须修正", "结论不是修正", "结论不是微调",
         "结论不是预测翻转", "更新判断", "切换为", "自动作废", "基准作废",
-        "权重翻转", "升格为", "降格为", "翻转"
+        "权重翻转", "升格为", "降格为", "降级为", "作废", "修正为", "翻转", "推翻"
+    ]
+
+    private static let noFlipMarkers: [String] = [
+        "结论不翻转", "不翻转", "不推翻", "不是推翻", "不会翻转", "并非翻转", "不作推翻"
+    ]
+
+    private static let flipMarkers: [String] = [
+        "结论必须修正", "权重翻转", "基准作废", "自动作废", "作废"
+    ]
+
+    private static let conditionalUpdateMarkers: [String] = [
+        "降级为", "降格为", "升格为", "切换为", "更新判断", "修正为",
+        "结论不是修正", "结论不是微调", "结论不是预测翻转", "翻转", "推翻"
     ]
 
     private static let evidenceMarkers: [String] = [
@@ -104,19 +128,27 @@ enum SpeechActClassifier {
         let content = turn.content
         let head = prefix(content, 110)
         let lead = prefix(content, 24)
+        let turnByShortID = Dictionary(
+            allTurns.map { (DateFormatting.shortID($0.id), $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
 
         let evidence = extractSentences(content, markers: evidenceMarkers, limit: 3)
         let risks = extractSentences(content, markers: riskMarkers, limit: 2)
-        let updateText = extractSentences(content, markers: conclusionUpdateMarkers, limit: 1).first
-        let declaresUpdate = updateText != nil
+        let direction = conclusionChangeDirection(in: content)
+        let declaresUpdate = direction == .conditional || direction == .flip
+        let updateText = declaresUpdate
+            ? extractSentences(content, markers: conclusionUpdateMarkers, limit: 1).first
+            : nil
         let referenced = referencedTurns(in: content, allTurns: allTurns)
 
         // 初轮独立分析：自述「最担心的反面情形」属于个人判断，不是对其他成员的质疑或回应
         if turn.roundIndex == 0 && content.contains("最担心的反面情形") {
             return SpeechAct(
                 turnID: turn.id, intent: .analysis, targetScope: .unspecified,
-                mentionedMemberIDs: [], addressedChallengerIDs: [], referencedTurnIDs: referenced,
-                declaresConclusionUpdate: false, conclusionUpdateText: nil,
+                mentionedMemberIDs: [], addressedChallengerIDs: [], addressedChallengeIDs: [],
+                referencedTurnIDs: referenced,
+                declaresConclusionUpdate: false, conclusionChangeDirection: .none, conclusionUpdateText: nil,
                 evidencePoints: evidence, riskPoints: risks, claim: firstClaim(content)
             )
         }
@@ -124,8 +156,9 @@ enum SpeechActClassifier {
         let echoOnly = echoChallengeMarkers.contains { head.contains($0) }
         let strongChallenge = strongChallengeMarkers.contains { content.contains($0) }
             || (echoOnly == false && headChallengeMarkers.contains { lead.contains($0) })
-        let strongResponse = headResponseMarkers.contains { head.contains($0) }
-            || strongResponseMarkers.contains { content.contains($0) }
+        let headHasResponseMarker = headResponseMarkers.contains { head.contains($0) }
+        let contentHasStrongResponseMarker = strongResponseMarkers.contains { content.contains($0) }
+        let strongResponse = headHasResponseMarker || contentHasStrongResponseMarker
 
         let intent: SpeechIntent
         if strongChallenge && strongResponse {
@@ -176,11 +209,30 @@ enum SpeechActClassifier {
             scope = .unspecified
         }
 
-        // 回应对象：只取含回应声明的句子中被点名的成员，避免把转述当回应
+        // 回应对象：前 200 字 + 所有含回应声明的句子，兼容「正面回应 [Txxxx]」标记与姓名跨行
         let claimSentences = sentences.filter { sentence in
             responseClaimMarkers.contains { sentence.contains($0) }
         }.joined(separator: " ")
-        let addressed = memberIDs(matching: claimSentences, nameByID: nameByID, excluding: turn.memberID)
+        let isResponseContext = headHasResponseMarker || contentHasStrongResponseMarker || turn.kind == .response
+        let addressedWindow = prefix(content, 200) + " " + claimSentences
+        var addressed = isResponseContext
+            ? memberIDs(matching: addressedWindow, nameByID: nameByID, excluding: turn.memberID)
+            : memberIDs(matching: claimSentences, nameByID: nameByID, excluding: turn.memberID)
+
+        // 回应语境下把被引用的 [T短ID] 反查为原发言作者，补齐跨行漏记的回应对象
+        var addressedChallengeIDs: [UUID] = []
+        if isResponseContext {
+            var seenIDs: Set<UUID> = []
+            for refID in referenced {
+                guard refID != turn.id, seenIDs.insert(refID).inserted else { continue }
+                addressedChallengeIDs.append(refID)
+                if let authorID = turnByShortID[DateFormatting.shortID(refID)]?.memberID,
+                   authorID != turn.memberID,
+                   !addressed.contains(authorID) {
+                    addressed.append(authorID)
+                }
+            }
+        }
 
         return SpeechAct(
             turnID: turn.id,
@@ -188,8 +240,10 @@ enum SpeechActClassifier {
             targetScope: scope,
             mentionedMemberIDs: targets,
             addressedChallengerIDs: addressed,
+            addressedChallengeIDs: addressedChallengeIDs,
             referencedTurnIDs: referenced,
             declaresConclusionUpdate: declaresUpdate,
+            conclusionChangeDirection: direction,
             conclusionUpdateText: updateText,
             evidencePoints: evidence,
             riskPoints: risks,
@@ -235,17 +289,42 @@ enum SpeechActClassifier {
         return result
     }
 
+    /// 兼容 `[Txxxxxx]` 与「正面回应/回应/引用 Txxxxxx」裸短 ID（限定 T + 恰好 6 位十六进制，避免误匹配普通英文词）
     private static func referencedTurns(in text: String, allTurns: [Turn]) -> [UUID] {
-        guard let regex = try? NSRegularExpression(pattern: "\\[T([0-9A-Fa-f]{6})\\]") else { return [] }
+        let pattern = "\\[T([0-9A-Fa-f]{6})\\]|(?:正面回应|回应|引用|对应|针对)[^。\\n]{0,6}?T([0-9A-Fa-f]{6})(?![0-9A-Fa-f])"
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
         let ns = text as NSString
         let matches = regex.matches(in: text, range: NSRange(location: 0, length: ns.length))
-        let shortIDs = matches.compactMap { match -> String? in
-            guard match.numberOfRanges > 1 else { return nil }
-            return ns.substring(with: match.range(at: 1)).uppercased()
+        var shortIDs: [String] = []
+        for match in matches {
+            guard match.numberOfRanges > 2 else { continue }
+            let range = match.range(at: 1).location != NSNotFound ? match.range(at: 1) : match.range(at: 2)
+            guard range.location != NSNotFound else { continue }
+            let id = ns.substring(with: range).uppercased()
+            if !shortIDs.contains(id) { shortIDs.append(id) }
         }
         guard !shortIDs.isEmpty else { return [] }
         let byShort = Dictionary(allTurns.map { (DateFormatting.shortID($0.id), $0.id) }, uniquingKeysWith: { first, _ in first })
-        return shortIDs.compactMap { byShort[$0] }
+        var result: [UUID] = []
+        for shortID in shortIDs {
+            if let id = byShort[shortID], !result.contains(id) { result.append(id) }
+        }
+        return result
+    }
+
+    /// 判定结论变化方向：先剔除「不翻转 / 不推翻」否定措辞，再判断是否出现实质修正或翻转
+    private static func conclusionChangeDirection(in content: String) -> ConclusionChangeDirection {
+        var cleaned = content
+        for marker in noFlipMarkers {
+            cleaned = cleaned.replacingOccurrences(of: marker, with: "")
+        }
+        let hasSubstantive = (flipMarkers + conditionalUpdateMarkers).contains { cleaned.contains($0) }
+        if !hasSubstantive {
+            return noFlipMarkers.contains { content.contains($0) } ? .noFlip : .none
+        }
+        if flipMarkers.contains(where: { cleaned.contains($0) }) { return .flip }
+        if conditionalUpdateMarkers.contains(where: { cleaned.contains($0) }) { return .conditional }
+        return .none
     }
 
     private static func sentences(of text: String) -> [String] {
