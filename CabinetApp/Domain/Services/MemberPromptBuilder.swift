@@ -93,9 +93,11 @@ enum MemberPromptBuilder {
           "hostNote": "主持人阶段小结（可选）"
         }
         规则：
+        - 优先输出最关键的 1~2 条分歧，字段必须齐全，JSON 必须完整闭合，不要输出围栏或说明文字。
+        - relatedTurnIDs 若记不全可输出空数组 []，不要编造 UUID；positions 中的 memberID 必须原样复制白名单 UUID。
         - 不得点名主持人自己；不得自指（memberID == targetMemberID）。
         - 若观点已充分收敛，将 converged 设为 true，summons 返回空数组。
-        - 若存在分歧，summons 应优先围绕 high 严重度分歧，最多 3 条。
+        - 若存在分歧，summons 应优先围绕 high 严重度分歧，最多 2 条。
         """
     }
 
