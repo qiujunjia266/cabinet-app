@@ -64,7 +64,7 @@ enum DiscussionExporter {
 
     static func makeDocument(from snapshot: SessionSnapshot) -> ExportDocument {
         let nameByID = Dictionary(
-            uniqueKeysWithValues: snapshot.turns.map { ($0.memberID, $0.memberName) },
+            snapshot.turns.map { ($0.memberID, $0.memberName) },
             uniquingKeysWith: { first, _ in first }
         )
         let speechActs = SpeechActClassifier.classifyAll(turns: snapshot.turns, nameByID: nameByID)
@@ -219,7 +219,7 @@ enum DiscussionExporter {
 
         let document = makeDocument(from: snapshot)
         let nameByID = Dictionary(
-            uniqueKeysWithValues: snapshot.turns.map { ($0.memberID, $0.memberName) },
+            snapshot.turns.map { ($0.memberID, $0.memberName) },
             uniquingKeysWith: { first, _ in first }
         )
         let speechActs = SpeechActClassifier.classifyAll(turns: snapshot.turns, nameByID: nameByID)
