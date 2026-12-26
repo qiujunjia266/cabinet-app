@@ -17,6 +17,7 @@ final class SessionRecord {
     var resultData: Data?
     var usageData: Data
     var configData: Data
+    var followUpsData: Data = Data()
 
     init(
         id: UUID,
@@ -41,6 +42,7 @@ final class SessionRecord {
         self.resultData = nil
         self.usageData = (try? JSONEncoder().encode(UsageTotals())) ?? Data()
         self.configData = (try? JSONEncoder().encode(config)) ?? Data()
+        self.followUpsData = (try? JSONEncoder().encode([FollowUpRecord]())) ?? Data()
     }
 
     var status: SessionStatus {
@@ -76,5 +78,10 @@ final class SessionRecord {
     var config: DiscussionConfig {
         get { (try? JSONDecoder().decode(DiscussionConfig.self, from: configData)) ?? DiscussionConfig() }
         set { configData = (try? JSONEncoder().encode(newValue)) ?? Data() }
+    }
+
+    var followUps: [FollowUpRecord] {
+        get { (try? JSONDecoder().decode([FollowUpRecord].self, from: followUpsData)) ?? [] }
+        set { followUpsData = (try? JSONEncoder().encode(newValue)) ?? Data() }
     }
 }
