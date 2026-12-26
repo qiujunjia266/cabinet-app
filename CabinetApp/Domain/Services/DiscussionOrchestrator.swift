@@ -174,7 +174,9 @@ actor DiscussionOrchestrator {
                     providers: providers,
                     host: host,
                     config: config,
-                    forcedCandidates: state.pendingChallenges,
+                    forcedCandidates: state.pendingChallenges.filter {
+                        Self.challengePriority($0, disagreements: state.disagreements) >= 2
+                    },
                     state: state,
                     box: box
                 )
@@ -545,7 +547,12 @@ actor DiscussionOrchestrator {
             }
             Self.reconcilePendingChallenges(&state.pendingChallenges, with: outcome, memberNames: memberNames)
         }
-        for challengeID in plan.forcedChallengeIDs {
+        // 仅当强制回应实际成功时消耗闭环额度，网络失败不扣减额度
+        let succeededForcedChallengeIDs = Set(
+            summonOutcomes.filter { $0.turn.status == .succeeded }
+                .flatMap { $0.closesChallengeIDs }
+        )
+        for challengeID in plan.forcedChallengeIDs where succeededForcedChallengeIDs.contains(challengeID) {
             if let index = state.pendingChallenges.firstIndex(where: { $0.turnID == challengeID }) {
                 state.pendingChallenges[index].forcedAttempts += 1
             }
@@ -816,21 +823,17 @@ actor DiscussionOrchestrator {
                     slots[existingIndex] = (updated, merged, true)
                 } else {
                     let existing = slots[existingIndex].summon
-                    let coversPrimary = existing.mode == .response
-                        && existing.targetMemberID == primary.challengerID
-                    if coversPrimary {
-                        var merged = slots[existingIndex].closes
-                        merged.append(contentsOf: ids)
-                        slots[existingIndex] = (existing, merged, false)
-                    } else if let evict = weakestSlotIndex(
-                        in: slots,
-                        direction: direction,
-                        summonCount: summonCount,
-                        lastRole: lastRole,
-                        failedMemberIDs: failedMemberIDs,
-                        membersByID: membersByID
-                    ) {
-                        slots[evict] = (forced, ids, true)
+                    let challengerIDs = Set(group.challenges.map { $0.challengerID })
+                    // 仅当该 response 点名显式覆盖本组「全部」质疑者时，才允许关闭整组 ids
+                    let coversAll = existing.mode == .response
+                        && challengerIDs.count == 1
+                        && (existing.targetMemberID.map { challengerIDs.contains($0) } ?? false)
+                    if coversAll {
+                        slots[existingIndex] = (existing, ids, false)
+                    } else {
+                        // 直接替换同一成员的冲突槽位：forced.instruction 含全部 lines、closes 含全部 ids，
+                        // 同一成员仍只有一个槽位，不重复点名、不淘汰其他成员槽位
+                        slots[existingIndex] = (forced, ids, true)
                     }
                 }
                 continue
@@ -973,15 +976,20 @@ actor DiscussionOrchestrator {
     // MARK: - Summary Fallback
 
     nonisolated private static func isUsableSummary(_ result: StructuredResult) -> Bool {
-        guard result.parseStrategy != .plainTextFallback,
-              result.parseStrategy != .sectionFallback else { return false }
+        guard result.parseStrategy == .strictJSON || result.parseStrategy == .fencedJSON
+                || result.parseStrategy == .balancedBraceJSON || result.parseStrategy == .repairedJSON else {
+            return false
+        }
         let conclusion = result.finalConclusion.trimmingCharacters(in: .whitespacesAndNewlines)
-        let hasConclusion = !conclusion.isEmpty
-            && !conclusion.contains("主持人未给出单一结论")
-            && !conclusion.contains("请查看分项内容")
-        let hasItems = !result.consensus.isEmpty || !result.keyDisagreements.isEmpty
-            || !result.reasoningBasis.isEmpty || !result.risksAndOpenQuestions.isEmpty
-        return hasConclusion && hasItems
+        guard !conclusion.isEmpty,
+              !conclusion.contains("主持人未给出单一结论"),
+              !conclusion.contains("请查看分项内容"),
+              !conclusion.contains("主持人汇总服务暂未返回可解析内容") else { return false }
+        // 与 hostSummaryPrompt「5 项字段全部给出、非空」对齐，避免 UI 出现「（无）」
+        return !result.consensus.isEmpty
+            && !result.keyDisagreements.isEmpty
+            && !result.reasoningBasis.isEmpty
+            && !result.risksAndOpenQuestions.isEmpty
     }
 
     nonisolated private static func buildSummaryUserPrompt(
