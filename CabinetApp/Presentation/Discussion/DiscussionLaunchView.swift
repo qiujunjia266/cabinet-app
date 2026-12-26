@@ -27,7 +27,9 @@ final class DiscussionLaunchViewModel {
     func refreshMissingKeys(container: AppContainer) {
         let defaultProvider = providers.first
         var result: [String] = []
-        for member in members where selectedMemberIDs.contains(member.id) {
+        var checked = Set<UUID>()
+        let relevant = members.filter { selectedMemberIDs.contains($0.id) || $0.id == hostID }
+        for member in relevant where checked.insert(member.id).inserted {
             let provider = providers.first { $0.id == member.binding.providerID } ?? defaultProvider
             if let provider, !container.vault.containsSecret(for: provider.keychainAccount), !result.contains(provider.name) {
                 result.append(provider.name)
@@ -84,7 +86,7 @@ struct DiscussionLaunchView: View {
             VStack(alignment: .leading, spacing: Theme.spacingLoose) {
                 VStack(alignment: .leading, spacing: Theme.spacing) {
                     Text("发起内阁讨论").font(Theme.title)
-                    Text("独立初轮 → 主持人识别分歧与点名质询 → 五部分结构化结论")
+                    Text("独立初轮 → 主持人识别分歧与点名质询 → 五部分结构化结论 → 可继续追问或指定角色二次辩论")
                         .font(Theme.caption)
                         .foregroundStyle(Theme.secondaryText)
                 }
@@ -189,6 +191,7 @@ struct DiscussionLaunchView: View {
         }
         .task { await viewModel.load(container: container) }
         .onChange(of: viewModel.selectedMemberIDs) { _, _ in viewModel.refreshMissingKeys(container: container) }
+        .onChange(of: viewModel.hostID) { _, _ in viewModel.refreshMissingKeys(container: container) }
     }
 
 }
