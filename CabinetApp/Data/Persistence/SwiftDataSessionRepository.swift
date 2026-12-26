@@ -101,6 +101,15 @@ final class SwiftDataSessionRepository: SessionRepository, DiscussionWriting {
         try context.save()
     }
 
+    func appendFollowUp(_ record: FollowUpRecord, to sessionID: UUID) async throws {
+        let predicate = #Predicate<SessionRecord> { $0.id == sessionID }
+        guard let session = try context.fetch(FetchDescriptor<SessionRecord>(predicate: predicate)).first else { return }
+        var items = session.followUps
+        items.append(record)
+        session.followUps = items
+        try context.save()
+    }
+
     // MARK: - 运行期状态更新
 
     func updatePhase(_ phase: DiscussionPhase, for sessionID: UUID) async throws {
@@ -155,7 +164,8 @@ final class SwiftDataSessionRepository: SessionRepository, DiscussionWriting {
             turns: turns,
             disagreements: disagreements,
             result: record.result,
-            usage: record.usage
+            usage: record.usage,
+            followUps: record.followUps
         )
     }
 
