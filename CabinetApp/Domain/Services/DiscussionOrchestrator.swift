@@ -116,15 +116,8 @@ actor DiscussionOrchestrator {
         guard participants.count >= 2 else {
             throw NetworkError.allMembersFailed(count: participants.count)
         }
-
-        var turns: [Turn] = []
-        var disagreements: [Disagreement] = []
-        var seenDisagreementKeys: Set<String> = []
-        var usage = UsageTotals()
-        var summonCount: [UUID: Int] = [:]
-        var lastRole: [UUID: SummonMode] = [:]
-        var failedMemberIDs: Set<UUID> = []
-        var consecutiveEmptyRounds = 0
+        let memberNames = Self.memberNameMap(for: participants)
+        var state = OrchestrationState()
 
         // MARK: 阶段 A：初轮独立分析
         try await waitIfPaused(sessionID: sessionID)
@@ -157,319 +150,425 @@ actor DiscussionOrchestrator {
             return results
         }
         for outcome in initialOutcomes where outcome.turn.status != .skipped {
-            turns.append(outcome.turn)
-            accumulate(usage: &usage, turn: outcome.turn)
-            if outcome.turn.status == .failed { failedMemberIDs.insert(outcome.turn.memberID) }
+            state.turns.append(outcome.turn)
+            accumulate(usage: &state.usage, turn: outcome.turn)
+            if outcome.turn.status == .failed { state.failedMemberIDs.insert(outcome.turn.memberID) }
         }
-        try? await writer.updateUsage(usage, for: sessionID)
+        try? await writer.updateUsage(state.usage, for: sessionID)
 
-        let initialSuccess = turns.filter { $0.status == .succeeded }.count
+        let initialSuccess = state.turns.filter { $0.status == .succeeded }.count
         guard initialSuccess > 0 else {
-            try? await writer.finalizeSession(sessionID, result: nil, status: .failed, usage: usage)
+            try? await writer.finalizeSession(sessionID, result: nil, status: .failed, usage: state.usage)
             throw NetworkError.allMembersFailed(count: participants.count)
         }
 
-        // MARK: 阶段 B：多轮质询
+        // MARK: 阶段 B：多轮质询（含未闭环质疑强制补位）
         if config.rounds > 0 {
-        for round in 1...config.rounds {
-            try await waitIfPaused(sessionID: sessionID)
-            box.yield(.phaseChanged(.inquiry))
-            try? await writer.updatePhase(.inquiry, for: sessionID)
-
-            let transcript = formatTranscript(turns: turns, budget: config.transcriptCharBudget)
-            let hostSystemPrompt = MemberPromptBuilder.hostDirectionPrompt(members: participants)
-            let hostUserPrompt = """
-            原始问题：\(question)
-
-            当前讨论记录（[T短ID] 成员(轮次/类型)：内容）：
-            \(transcript)
-            """
-
-            var directionText: String
-            do {
-                directionText = try await callHost(
-                    provider: Self.resolveProvider(for: host, providers: providers),
-                    host: host,
-                    config: config,
-                    systemPrompt: hostSystemPrompt,
-                    userPrompt: hostUserPrompt,
-                    temperature: 0.3,
-                    maxTokens: 3072,
-                    expectsJSON: true
-                )
-            } catch let error as NetworkError {
-                if case .unauthorized = error,
-                   let provider = Self.resolveProvider(for: host, providers: providers) {
-                    vault.invalidate(account: provider.keychainAccount)
-                }
-                directionText = ""
-            } catch {
-                directionText = ""
-            }
-
-            var rawDirection = directionText.isEmpty ? nil : parseDirection(directionText)
-            if rawDirection == nil && !directionText.isEmpty {
-                let retryPrompt = hostSystemPrompt
-                    + "\n\n重要：上一次输出未能解析。请重新输出简短、完整、可解析的 JSON：disagreements 最多 1 条、summons 最多 2 条，relatedTurnIDs 可为 []，所有字段必须齐全，UUID 必须原样复制白名单。"
-                do {
-                    let retryText = try await callHost(
-                        provider: Self.resolveProvider(for: host, providers: providers),
-                        host: host,
-                        config: config,
-                        systemPrompt: retryPrompt,
-                        userPrompt: hostUserPrompt,
-                        temperature: 0.1,
-                        maxTokens: 3072,
-                        expectsJSON: true
-                    )
-                    rawDirection = parseDirection(retryText)
-                } catch let error as NetworkError {
-                    if case .unauthorized = error,
-                       let provider = Self.resolveProvider(for: host, providers: providers) {
-                        vault.invalidate(account: provider.keychainAccount)
-                    }
-                } catch {
-                    // 交给本地确定性兜底
-                }
-            }
-            let fallback = rawDirection == nil
-            let baseDirection = rawDirection ?? DisagreementHeuristic.fallbackDirection(
-                sessionID: sessionID,
-                round: round,
-                turns: turns,
-                eligibleMembers: participants,
-                host: host,
-                maxSummons: config.maxSummonsPerRound,
-                allowHostSelfSummon: config.allowHostSelfSummon
-            )
-            let validated = validateDirection(
-                baseDirection,
-                eligibleMembers: participants,
-                host: host,
-                turns: turns,
-                round: round,
-                sessionID: sessionID,
-                config: config,
-                summonCount: summonCount,
-                lastRole: lastRole,
-                failedMemberIDs: failedMemberIDs
-            )
-            let direction = fallback
-                ? validated
-                : DisagreementHeuristic.supplementSummons(
-                    direction: validated,
+            for round in 1...config.rounds {
+                let result = try await runInquiryRound(
                     sessionID: sessionID,
                     round: round,
-                    eligibleMembers: participants,
+                    isClosingRound: false,
+                    question: question,
+                    participants: participants,
+                    providers: providers,
                     host: host,
-                    maxSummons: config.maxSummonsPerRound,
-                    allowHostSelfSummon: config.allowHostSelfSummon
+                    config: config,
+                    forcedCandidates: state.pendingChallenges,
+                    state: state,
+                    box: box
                 )
-            let roundDisagreements = Self.makeDisagreements(
-                from: direction.disagreements,
-                round: round,
+                state = result.state
+                if !result.shouldContinue { break }
+            }
+        }
+
+        // MARK: 阶段 B2：未闭环高/中优先级质疑的收尾回应轮（最多 1 轮）
+        let closingCandidates = state.pendingChallenges.filter { challenge in
+            Self.challengePriority(challenge, disagreements: state.disagreements) >= 2
+            && challenge.forcedAttempts < 2
+            && !state.failedMemberIDs.contains(challenge.targetMemberID)
+            && memberNames[challenge.targetMemberID] != nil
+            && memberNames[challenge.challengerID] != nil
+            && (config.allowHostSelfSummon || challenge.targetMemberID != host.id)
+        }
+        if !closingCandidates.isEmpty {
+            box.yield(.hostDirective("仍有 \(closingCandidates.count) 条质疑未闭环，追加收尾回应轮要求被质疑者正面作答。"))
+            let result = try await runInquiryRound(
                 sessionID: sessionID,
-                turns: turns,
-                eligibleMembers: participants
+                round: config.rounds + 1,
+                isClosingRound: true,
+                question: question,
+                participants: participants,
+                providers: providers,
+                host: host,
+                config: config,
+                forcedCandidates: closingCandidates,
+                state: state,
+                box: box
             )
-
-            let uniqueRoundDisagreements = roundDisagreements.filter { item in
-                seenDisagreementKeys.insert("\(item.title)|\(item.detail)").inserted
-            }
-            disagreements.append(contentsOf: uniqueRoundDisagreements)
-            try? await writer.replaceDisagreements(uniqueRoundDisagreements, for: sessionID, round: round)
-            box.yield(.disagreementsIdentified(uniqueRoundDisagreements))
-            box.yield(.hostDirective(direction.hostNote))
-
-            if direction.converged || direction.summons.isEmpty {
-                if uniqueRoundDisagreements.isEmpty {
-                    consecutiveEmptyRounds += 1
-                    if consecutiveEmptyRounds >= 2 { break }
-                } else {
-                    consecutiveEmptyRounds = 0
-                }
-                if direction.converged { break }
-                continue
-            }
-
-            let summonOutcomes = await withTaskGroup(of: TurnOutcome.self) { group in
-                for (summonIndex, summon) in direction.summons.enumerated() {
-                    group.addTask { [self] in
-                        guard let member = participants.first(where: { $0.id == summon.memberID }) else {
-                            let skipped = Turn(
-                                id: UUID(),
-                                sessionID: sessionID,
-                                phase: .inquiry,
-                                roundIndex: round,
-                                memberID: summon.memberID,
-                                memberName: "未知成员",
-                                kind: summon.mode == .challenge ? .challenge : .response,
-                                targetMemberID: summon.targetMemberID,
-                                content: "",
-                                citedTurnIDs: [],
-                                status: .skipped,
-                                failure: nil,
-                                promptTokens: nil,
-                                completionTokens: nil,
-                                latency: 0,
-                                startedAt: Date(),
-                                finishedAt: Date()
-                            )
-                            return TurnOutcome(turn: skipped)
-                        }
-                        let disagreementIndex = summon.aboutDisagreementIndex ?? summonIndex
-                        let relatedDisagreement = roundDisagreements.indices.contains(disagreementIndex)
-                            ? roundDisagreements[disagreementIndex] : nil
-                        let targetQuote = Self.targetExcerpt(for: summon.targetMemberID, in: turns)
-                        let userPrompt = Self.buildSummonUserPrompt(
-                            question: question,
-                            disagreement: relatedDisagreement,
-                            targetQuote: targetQuote,
-                            instruction: summon.instruction,
-                            mode: summon.mode
-                        )
-                        let provider = Self.resolveProvider(for: member, providers: providers)
-                        let outcome = await self.performTurn(
-                            sessionID: sessionID,
-                            member: member,
-                            provider: provider,
-                            question: question,
-                            systemPrompt: MemberPromptBuilder.summonPrompt(
-                                for: member,
-                                mode: summon.mode,
-                                instruction: summon.instruction
-                            ),
-                            userPrompt: userPrompt,
-                            phase: .inquiry,
-                            roundIndex: round,
-                            kind: summon.mode == .challenge ? .challenge : .response,
-                            targetMemberID: summon.targetMemberID,
-                            citedTurnIDs: relatedDisagreement?.relatedTurnIDs ?? [],
-                            config: config,
-                            box: box
-                        )
-                        try? await self.waitIfPaused(sessionID: sessionID)
-                        return outcome
-                    }
-                }
-                var results: [TurnOutcome] = []
-                for await outcome in group { results.append(outcome) }
-                return results
-            }
-
-            for outcome in summonOutcomes where outcome.turn.status != .skipped {
-                turns.append(outcome.turn)
-                accumulate(usage: &usage, turn: outcome.turn)
-                if outcome.turn.status == .failed { failedMemberIDs.insert(outcome.turn.memberID) }
-                if outcome.turn.status == .succeeded {
-                    summonCount[outcome.turn.memberID, default: 0] += 1
-                    lastRole[outcome.turn.memberID] = outcome.turn.kind == .challenge ? .challenge : .response
-                    failedMemberIDs.remove(outcome.turn.memberID)
-                }
-            }
-            try? await writer.updateUsage(usage, for: sessionID)
-
-            if roundDisagreements.isEmpty {
-                consecutiveEmptyRounds += 1
-            } else {
-                consecutiveEmptyRounds = 0
-            }
-
-            let roundFailures = summonOutcomes.filter { $0.turn.status == .failed }.count
-            if roundFailures > summonOutcomes.count / 2 && roundFailures >= 2 {
-                box.yield(.hostDirective("本轮失败率过高，结论代表性受限，即将进入汇总。"))
-                break
-            }
-            if consecutiveEmptyRounds >= 2 { break }
-        }
+            state = result.state
         }
 
-        // MARK: 阶段 C：结构化汇总
+        // MARK: 阶段 C：结构化汇总（多轮降级 + 本地确定性兜底）
         try await waitIfPaused(sessionID: sessionID)
         box.yield(.phaseChanged(.summary))
         try? await writer.updatePhase(.summary, for: sessionID)
 
-        let summaryTranscript = formatTranscript(turns: turns, budget: config.transcriptCharBudget)
-        let disagreementsText = disagreements.isEmpty
+        let summaryBudget = min(config.transcriptCharBudget, 10_000)
+        let disagreementsText = state.disagreements.isEmpty
             ? "（本场未识别到明确分歧）"
-            : disagreements.map { "- 【\($0.severity.rawValue)】\($0.title)：\($0.detail)" }.joined(separator: "\n")
-        let failedSummary = failedMemberIDs.isEmpty
+            : state.disagreements.map { "- 【\($0.severity.rawValue)】\($0.title)：\($0.detail)" }.joined(separator: "\n")
+        let unresolvedText = Self.formatUnresolvedChallenges(state.pendingChallenges)
+        let unresolvedForPrompt = unresolvedText.isEmpty ? "（无未回应的质疑）" : unresolvedText
+        let failedSummary = state.failedMemberIDs.isEmpty
             ? ""
-            : participants.filter { failedMemberIDs.contains($0.id) }
+            : participants.filter { state.failedMemberIDs.contains($0.id) }
                 .map { "- \($0.name)" }.joined(separator: "\n")
 
-        let summaryUserPrompt = """
-        原始问题：\(question)
-
-        全部发言记录：
-        \(summaryTranscript)
-
-        已识别分歧：
-        \(disagreementsText)
-
-        请严格按系统提示中的 5 项 JSON Schema 输出。
-        """
+        let hostProvider = Self.resolveProvider(for: host, providers: providers)
+        let baseSystemPrompt = MemberPromptBuilder.hostSummaryPrompt(
+            question: question,
+            failedSummary: failedSummary,
+            unresolvedChallenges: unresolvedForPrompt
+        )
+        let compactExtra = "\n\n重要：上一次输出未能解析或不完整。请直接输出简短、完整、可解析的 JSON 对象，5 项字段全部给出，每项最多 2 条、每条不超过 60 字，不要 Markdown 围栏或额外说明。"
+        let minimalExtra = "\n\n重要：这是最后一次尝试。请只输出一个最小但完整的 JSON 对象，5 项字段全部存在且非空，每项 1 条、每条不超过 45 字，不要围栏与解释。"
+        let attempts: [(budget: Int, systemPrompt: String, temperature: Double)] = [
+            (summaryBudget, baseSystemPrompt, 0.2),
+            (min(summaryBudget, 4_500), baseSystemPrompt + compactExtra, 0.1),
+            (min(summaryBudget, 1_800), baseSystemPrompt + minimalExtra, 0.0)
+        ]
 
         var summaryResult: StructuredResult?
-        do {
-            let hostProvider = Self.resolveProvider(for: host, providers: providers)
-            let baseSystemPrompt = MemberPromptBuilder.hostSummaryPrompt(question: question, failedSummary: failedSummary)
-            let text = try await callHost(
-                provider: hostProvider,
-                host: host,
-                config: config,
-                systemPrompt: baseSystemPrompt,
-                userPrompt: summaryUserPrompt,
-                temperature: 0.2,
-                maxTokens: 4096,
-                expectsJSON: true
+        var lastRawText = ""
+        for attempt in attempts {
+            let summaryTranscript = formatTranscript(turns: state.turns, budget: attempt.budget)
+            let summaryUserPrompt = Self.buildSummaryUserPrompt(
+                question: question,
+                transcript: summaryTranscript,
+                disagreementsText: disagreementsText,
+                unresolvedText: unresolvedForPrompt,
+                compact: attempt.temperature < 0.2
             )
-            let parsed = StructuredResultParser.parse(text)
-            let needsRetry = parsed.parseStrategy == .plainTextFallback
-                || parsed.parseStrategy == .sectionFallback
-                || (parsed.consensus.isEmpty && parsed.keyDisagreements.isEmpty
-                    && parsed.reasoningBasis.isEmpty && parsed.risksAndOpenQuestions.isEmpty)
-            let finalParsed: StructuredResult
-            if needsRetry {
-                let retryPrompt = baseSystemPrompt
-                    + "\n\n重要：上一次输出被截断或格式不正确。请重新输出一个简短、完整、可解析的 JSON 对象，5 项字段全部给出，每项最多 2 条、每条不超过 60 字，不要输出 Markdown 围栏或额外说明。"
-                let retryText = try await callHost(
+            do {
+                let text = try await callHost(
                     provider: hostProvider,
                     host: host,
                     config: config,
-                    systemPrompt: retryPrompt,
+                    systemPrompt: attempt.systemPrompt,
                     userPrompt: summaryUserPrompt,
-                    temperature: 0.1,
+                    temperature: attempt.temperature,
                     maxTokens: 4096,
                     expectsJSON: true
                 )
-                finalParsed = StructuredResultParser.parse(retryText)
-            } else {
-                finalParsed = parsed
+                lastRawText = text
+                let parsed = StructuredResultParser.parse(text)
+                if Self.isUsableSummary(parsed) {
+                    summaryResult = parsed
+                    break
+                }
+            } catch {
+                // 单次尝试的超时/限流/网络错误绝不覆盖已取得的结果，直接进入下一级降级尝试
             }
-            summaryResult = finalParsed
-            box.yield(.summaryParsed(finalParsed))
-        } catch let error as NetworkError {
-            if case .unauthorized = error,
-               let provider = Self.resolveProvider(for: host, providers: providers) {
-                vault.invalidate(account: provider.keychainAccount)
-            }
-            let fallback = StructuredResultParser.parse("")
-            summaryResult = fallback
-            box.yield(.summaryParsed(fallback))
-        } catch {
-            let fallback = StructuredResultParser.parse("")
-            summaryResult = fallback
-            box.yield(.summaryParsed(fallback))
         }
 
-        try? await writer.finalizeSession(sessionID, result: summaryResult, status: .completed, usage: usage)
+        let finalResult = summaryResult ?? Self.buildLocalSummary(
+            question: question,
+            turns: state.turns,
+            disagreements: state.disagreements,
+            unresolvedChallenges: state.pendingChallenges,
+            failedMemberIDs: state.failedMemberIDs,
+            participants: participants,
+            rawText: lastRawText
+        )
+        box.yield(.summaryParsed(finalResult))
+
+        try? await writer.finalizeSession(sessionID, result: finalResult, status: .completed, usage: state.usage)
         if let snapshot = try? await sessionRepository.fetch(id: sessionID) {
             box.yield(.finished(snapshot))
         } else {
             box.yield(.phaseChanged(.done))
         }
         _ = defaultProvider
+    }
+
+    // MARK: - Inquiry Round
+
+    private func runInquiryRound(
+        sessionID: UUID,
+        round: Int,
+        isClosingRound: Bool,
+        question: String,
+        participants: [Member],
+        providers: [ProviderConfig],
+        host: Member,
+        config: DiscussionConfig,
+        forcedCandidates: [PendingChallenge],
+        state: OrchestrationState,
+        box: StreamBox
+    ) async throws -> RoundExecutionResult {
+        var state = state
+        let memberNames = Self.memberNameMap(for: participants)
+
+        try await waitIfPaused(sessionID: sessionID)
+        box.yield(.phaseChanged(.inquiry))
+        try? await writer.updatePhase(.inquiry, for: sessionID)
+
+        let transcript = formatTranscript(turns: state.turns, budget: config.transcriptCharBudget)
+        let unresolvedForHost = isClosingRound
+            ? Self.formatUnresolvedChallenges(forcedCandidates)
+            : Self.formatUnresolvedChallenges(state.pendingChallenges.filter {
+                Self.challengePriority($0, disagreements: state.disagreements) >= 2 && $0.forcedAttempts < 2
+            })
+        let unresolvedSection = unresolvedForHost.isEmpty
+            ? ""
+            : "\n尚未回应的质疑清单（必须优先点名被质疑者正面回应，不得跳过）：\n\(unresolvedForHost)\n"
+        let hostSystemPrompt = MemberPromptBuilder.hostDirectionPrompt(
+            members: participants,
+            unresolvedChallenges: unresolvedForHost
+        )
+        let hostUserPrompt = """
+        原始问题：\(question)
+        \(unresolvedSection)
+        当前讨论记录（[T短ID] 成员(轮次/类型)：内容）：
+        \(transcript)
+        """
+
+        var directionText: String
+        do {
+            directionText = try await callHost(
+                provider: Self.resolveProvider(for: host, providers: providers),
+                host: host,
+                config: config,
+                systemPrompt: hostSystemPrompt,
+                userPrompt: hostUserPrompt,
+                temperature: 0.3,
+                maxTokens: 3072,
+                expectsJSON: true
+            )
+        } catch let error as NetworkError {
+            if case .unauthorized = error,
+               let provider = Self.resolveProvider(for: host, providers: providers) {
+                vault.invalidate(account: provider.keychainAccount)
+            }
+            directionText = ""
+        } catch {
+            directionText = ""
+        }
+
+        var rawDirection = directionText.isEmpty ? nil : parseDirection(directionText)
+        if rawDirection == nil && !directionText.isEmpty {
+            let retryPrompt = hostSystemPrompt
+                + "\n\n重要：上一次输出未能解析。请重新输出简短、完整、可解析的 JSON：disagreements 最多 1 条、summons 最多 2 条，relatedTurnIDs 可为 []，所有字段必须齐全，UUID 必须原样复制白名单。"
+            do {
+                let retryText = try await callHost(
+                    provider: Self.resolveProvider(for: host, providers: providers),
+                    host: host,
+                    config: config,
+                    systemPrompt: retryPrompt,
+                    userPrompt: hostUserPrompt,
+                    temperature: 0.1,
+                    maxTokens: 3072,
+                    expectsJSON: true
+                )
+                rawDirection = parseDirection(retryText)
+            } catch let error as NetworkError {
+                if case .unauthorized = error,
+                   let provider = Self.resolveProvider(for: host, providers: providers) {
+                    vault.invalidate(account: provider.keychainAccount)
+                }
+            } catch {
+                // 交给本地确定性兜底
+            }
+        }
+        let fallback = rawDirection == nil
+        let baseDirection = rawDirection ?? DisagreementHeuristic.fallbackDirection(
+            sessionID: sessionID,
+            round: round,
+            turns: state.turns,
+            eligibleMembers: participants,
+            host: host,
+            maxSummons: config.maxSummonsPerRound,
+            allowHostSelfSummon: config.allowHostSelfSummon
+        )
+        let validated = validateDirection(
+            baseDirection,
+            eligibleMembers: participants,
+            host: host,
+            turns: state.turns,
+            round: round,
+            sessionID: sessionID,
+            config: config,
+            summonCount: state.summonCount,
+            lastRole: state.lastRole,
+            failedMemberIDs: state.failedMemberIDs
+        )
+        let hostDirection = fallback
+            ? validated
+            : DisagreementHeuristic.supplementSummons(
+                direction: validated,
+                sessionID: sessionID,
+                round: round,
+                eligibleMembers: participants,
+                host: host,
+                maxSummons: config.maxSummonsPerRound,
+                allowHostSelfSummon: config.allowHostSelfSummon
+            )
+        // 强制补位：按 (被质疑者, 质疑者) 配对闭环，必要时挤掉低优先级 summon
+        let plan = enforceChallengeClosure(
+            direction: hostDirection,
+            candidates: forcedCandidates,
+            disagreements: state.disagreements,
+            participants: participants,
+            host: host,
+            config: config,
+            summonCount: state.summonCount,
+            lastRole: state.lastRole,
+            failedMemberIDs: state.failedMemberIDs
+        )
+        let direction = plan.direction
+        let roundDisagreements = Self.makeDisagreements(
+            from: direction.disagreements,
+            round: round,
+            sessionID: sessionID,
+            turns: state.turns,
+            eligibleMembers: participants
+        )
+
+        let uniqueRoundDisagreements = roundDisagreements.filter { item in
+            state.seenDisagreementKeys.insert("\(item.title)|\(item.detail)").inserted
+        }
+        state.disagreements.append(contentsOf: uniqueRoundDisagreements)
+        try? await writer.replaceDisagreements(uniqueRoundDisagreements, for: sessionID, round: round)
+        box.yield(.disagreementsIdentified(uniqueRoundDisagreements))
+        box.yield(.hostDirective(direction.hostNote))
+
+        if direction.converged || direction.summons.isEmpty {
+            if uniqueRoundDisagreements.isEmpty {
+                state.consecutiveEmptyRounds += 1
+                if state.consecutiveEmptyRounds >= 2 && !isClosingRound {
+                    return RoundExecutionResult(state: state, shouldContinue: false)
+                }
+            } else {
+                state.consecutiveEmptyRounds = 0
+            }
+            if direction.converged && !isClosingRound {
+                return RoundExecutionResult(state: state, shouldContinue: false)
+            }
+            return RoundExecutionResult(state: state, shouldContinue: true)
+        }
+
+        let turnsSnapshot = state.turns
+        let summonOutcomes = await withTaskGroup(of: TurnOutcome.self) { group in
+            for (summonIndex, summon) in direction.summons.enumerated() {
+                let closes = plan.closesBySummonIndex.indices.contains(summonIndex)
+                    ? plan.closesBySummonIndex[summonIndex] : []
+                group.addTask { [self] in
+                    guard let member = participants.first(where: { $0.id == summon.memberID }) else {
+                        let skipped = Turn(
+                            id: UUID(),
+                            sessionID: sessionID,
+                            phase: .inquiry,
+                            roundIndex: round,
+                            memberID: summon.memberID,
+                            memberName: "未知成员",
+                            kind: summon.mode == .challenge ? .challenge : .response,
+                            targetMemberID: summon.targetMemberID,
+                            content: "",
+                            citedTurnIDs: [],
+                            status: .skipped,
+                            failure: nil,
+                            promptTokens: nil,
+                            completionTokens: nil,
+                            latency: 0,
+                            startedAt: Date(),
+                            finishedAt: Date()
+                        )
+                        return TurnOutcome(turn: skipped)
+                    }
+                    let relatedDisagreement: Disagreement?
+                    if let explicitIndex = summon.aboutDisagreementIndex {
+                        relatedDisagreement = roundDisagreements.indices.contains(explicitIndex)
+                            ? roundDisagreements[explicitIndex] : nil
+                    } else {
+                        relatedDisagreement = nil
+                    }
+                    let targetQuote = Self.targetExcerpt(for: summon.targetMemberID, in: turnsSnapshot)
+                    let userPrompt = Self.buildSummonUserPrompt(
+                        question: question,
+                        disagreement: relatedDisagreement,
+                        targetQuote: targetQuote,
+                        instruction: summon.instruction,
+                        mode: summon.mode
+                    )
+                    let provider = Self.resolveProvider(for: member, providers: providers)
+                    let outcome = await self.performTurn(
+                        sessionID: sessionID,
+                        member: member,
+                        provider: provider,
+                        question: question,
+                        systemPrompt: MemberPromptBuilder.summonPrompt(
+                            for: member,
+                            mode: summon.mode,
+                            instruction: summon.instruction
+                        ),
+                        userPrompt: userPrompt,
+                        phase: .inquiry,
+                        roundIndex: round,
+                        kind: summon.mode == .challenge ? .challenge : .response,
+                        targetMemberID: summon.targetMemberID,
+                        citedTurnIDs: relatedDisagreement?.relatedTurnIDs ?? [],
+                        config: config,
+                        box: box
+                    )
+                    try? await self.waitIfPaused(sessionID: sessionID)
+                    return TurnOutcome(
+                        turn: outcome.turn,
+                        closesChallengeIDs: outcome.turn.status == .succeeded ? Set(closes) : []
+                    )
+                }
+            }
+            var results: [TurnOutcome] = []
+            for await outcome in group { results.append(outcome) }
+            return results
+        }
+
+        for outcome in summonOutcomes where outcome.turn.status != .skipped {
+            state.turns.append(outcome.turn)
+            accumulate(usage: &state.usage, turn: outcome.turn)
+            if outcome.turn.status == .failed { state.failedMemberIDs.insert(outcome.turn.memberID) }
+            if outcome.turn.status == .succeeded {
+                state.summonCount[outcome.turn.memberID, default: 0] += 1
+                state.lastRole[outcome.turn.memberID] = outcome.turn.kind == .challenge ? .challenge : .response
+                state.failedMemberIDs.remove(outcome.turn.memberID)
+            }
+            Self.reconcilePendingChallenges(&state.pendingChallenges, with: outcome, memberNames: memberNames)
+        }
+        for challengeID in plan.forcedChallengeIDs {
+            if let index = state.pendingChallenges.firstIndex(where: { $0.turnID == challengeID }) {
+                state.pendingChallenges[index].forcedAttempts += 1
+            }
+        }
+        try? await writer.updateUsage(state.usage, for: sessionID)
+
+        if roundDisagreements.isEmpty {
+            state.consecutiveEmptyRounds += 1
+        } else {
+            state.consecutiveEmptyRounds = 0
+        }
+
+        if !isClosingRound {
+            let roundFailures = summonOutcomes.filter { $0.turn.status == .failed }.count
+            if roundFailures > summonOutcomes.count / 2 && roundFailures >= 2 {
+                box.yield(.hostDirective("本轮失败率过高，结论代表性受限，即将进入汇总。"))
+                return RoundExecutionResult(state: state, shouldContinue: false)
+            }
+            if state.consecutiveEmptyRounds >= 2 {
+                return RoundExecutionResult(state: state, shouldContinue: false)
+            }
+        }
+        return RoundExecutionResult(state: state, shouldContinue: true)
     }
 
     // MARK: - Turn Execution
@@ -634,6 +733,364 @@ actor DiscussionOrchestrator {
             }
             throw error
         }
+    }
+
+    // MARK: - Challenge Closure
+
+    /// 将尚未闭环的质疑按 (被质疑者 → 质疑者) 配对强制补位，不改变既有主持人分歧识别与点名排序逻辑
+    private func enforceChallengeClosure(
+        direction: HostDirection,
+        candidates: [PendingChallenge],
+        disagreements: [Disagreement],
+        participants: [Member],
+        host: Member,
+        config: DiscussionConfig,
+        summonCount: [UUID: Int],
+        lastRole: [UUID: SummonMode],
+        failedMemberIDs: Set<UUID>
+    ) -> ChallengeClosurePlan {
+        let membersByID = Dictionary(
+            participants.map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let cap = min(
+            config.maxSummonsPerRound,
+            max(1, participants.count - (config.allowHostSelfSummon ? 0 : 1))
+        )
+
+        var seenMembers: Set<UUID> = []
+        var slots: [(summon: Summon, closes: [UUID], forced: Bool)] = []
+        for summon in direction.summons where seenMembers.insert(summon.memberID).inserted {
+            slots.append((summon, [], false))
+        }
+
+        let actionable = candidates.filter { challenge in
+            challenge.forcedAttempts < 2
+            && !failedMemberIDs.contains(challenge.targetMemberID)
+            && membersByID[challenge.targetMemberID] != nil
+            && membersByID[challenge.challengerID] != nil
+            && (config.allowHostSelfSummon || challenge.targetMemberID != host.id)
+        }
+        let sorted = actionable.sorted { lhs, rhs in
+            let lp = Self.challengePriority(lhs, disagreements: disagreements)
+            let rp = Self.challengePriority(rhs, disagreements: disagreements)
+            if lp != rp { return lp > rp }
+            if lhs.forcedAttempts != rhs.forcedAttempts { return lhs.forcedAttempts < rhs.forcedAttempts }
+            if lhs.roundIndex != rhs.roundIndex { return lhs.roundIndex < rhs.roundIndex }
+            return lhs.turnID.uuidString < rhs.turnID.uuidString
+        }
+
+        // 同一被质疑者面对多条质疑时合并到同一条回应点名，避免同轮重复点名与超上限
+        var groups: [(target: UUID, challenges: [PendingChallenge])] = []
+        for challenge in sorted {
+            if let index = groups.firstIndex(where: { $0.target == challenge.targetMemberID }) {
+                var existing = groups[index]
+                existing.challenges.append(challenge)
+                groups[index] = existing
+            } else {
+                groups.append((challenge.targetMemberID, [challenge]))
+            }
+        }
+
+        for group in groups {
+            let ids = group.challenges.map { $0.turnID }
+            let lines = group.challenges.map { challenge in
+                "- 正面回应 \(challenge.challengerName) 在 R\(challenge.roundIndex) 的质疑 [T\(DateFormatting.shortID(challenge.turnID))]：「\(challenge.excerpt)」"
+            }.joined(separator: "\n")
+            let instruction = "主持人强制补位：请逐条正面回应以下尚未闭环的具体质疑，针对其前提假设给出可检验依据，不得回避或转移话题：\n\(lines)"
+            let primary = group.challenges[0]
+            let forced = Summon(
+                memberID: group.target,
+                mode: .response,
+                targetMemberID: primary.challengerID,
+                aboutDisagreementIndex: nil,
+                instruction: instruction
+            )
+
+            if let existingIndex = slots.firstIndex(where: { $0.summon.memberID == group.target }) {
+                if slots[existingIndex].forced {
+                    var merged = slots[existingIndex].closes
+                    for id in ids where !merged.contains(id) { merged.append(id) }
+                    var updated = slots[existingIndex].summon
+                    updated.instruction += "\n" + lines
+                    slots[existingIndex] = (updated, merged, true)
+                } else {
+                    let existing = slots[existingIndex].summon
+                    let coversPrimary = existing.mode == .response
+                        && existing.targetMemberID == primary.challengerID
+                    if coversPrimary {
+                        var merged = slots[existingIndex].closes
+                        merged.append(contentsOf: ids)
+                        slots[existingIndex] = (existing, merged, false)
+                    } else if let evict = weakestSlotIndex(
+                        in: slots,
+                        direction: direction,
+                        summonCount: summonCount,
+                        lastRole: lastRole,
+                        failedMemberIDs: failedMemberIDs,
+                        membersByID: membersByID
+                    ) {
+                        slots[evict] = (forced, ids, true)
+                    }
+                }
+                continue
+            }
+
+            if slots.count < cap {
+                slots.append((forced, ids, true))
+            } else if let evict = weakestSlotIndex(
+                in: slots,
+                direction: direction,
+                summonCount: summonCount,
+                lastRole: lastRole,
+                failedMemberIDs: failedMemberIDs,
+                membersByID: membersByID
+            ) {
+                slots[evict] = (forced, ids, true)
+            }
+        }
+
+        if slots.count > cap { slots = Array(slots.prefix(cap)) }
+        let dispatchedForcedIDs = Set(slots.filter { $0.forced }.flatMap { $0.closes })
+        let hasForced = !dispatchedForcedIDs.isEmpty
+        var updatedDirection = direction
+        updatedDirection.summons = slots.map { $0.summon }
+        if hasForced {
+            updatedDirection.converged = false
+            let note = direction.hostNote ?? "主持人阶段小结"
+            updatedDirection.hostNote = note + "（已强制补位未闭环质疑的正面回应）"
+        }
+        return ChallengeClosurePlan(
+            direction: updatedDirection,
+            closesBySummonIndex: slots.map { $0.closes },
+            forcedChallengeIDs: dispatchedForcedIDs
+        )
+    }
+
+    private func weakestSlotIndex(
+        in slots: [(summon: Summon, closes: [UUID], forced: Bool)],
+        direction: HostDirection,
+        summonCount: [UUID: Int],
+        lastRole: [UUID: SummonMode],
+        failedMemberIDs: Set<UUID>,
+        membersByID: [UUID: Member]
+    ) -> Int? {
+        var bestIndex: Int?
+        var bestScore: (severity: Int, invocations: Int, notFailed: Int, roleFresh: Int, priority: Int)?
+        for index in slots.indices where !slots[index].forced {
+            let summon = slots[index].summon
+            let score = summonScore(
+                summon,
+                direction: direction,
+                summonCount: summonCount,
+                lastRole: lastRole,
+                failedMemberIDs: failedMemberIDs,
+                members: membersByID
+            )
+            if let current = bestScore {
+                let lower = score.severity < current.severity
+                    || (score.severity == current.severity && score.invocations < current.invocations)
+                    || (score.severity == current.severity && score.invocations == current.invocations
+                        && score.notFailed < current.notFailed)
+                    || (score.severity == current.severity && score.invocations == current.invocations
+                        && score.notFailed == current.notFailed && score.roleFresh < current.roleFresh)
+                    || (score.severity == current.severity && score.invocations == current.invocations
+                        && score.notFailed == current.notFailed && score.roleFresh == current.roleFresh
+                        && score.priority < current.priority)
+                if lower {
+                    bestIndex = index
+                    bestScore = score
+                }
+            } else {
+                bestIndex = index
+                bestScore = score
+            }
+        }
+        return bestIndex
+    }
+
+    nonisolated private static func reconcilePendingChallenges(
+        _ pending: inout [PendingChallenge],
+        with outcome: TurnOutcome,
+        memberNames: [UUID: String]
+    ) {
+        let turn = outcome.turn
+        guard turn.status == .succeeded else { return }
+        if turn.kind == .challenge {
+            guard !pending.contains(where: { $0.turnID == turn.id }),
+                  let targetID = turn.targetMemberID else { return }
+            pending.append(PendingChallenge(
+                turnID: turn.id,
+                roundIndex: turn.roundIndex,
+                challengerID: turn.memberID,
+                challengerName: turn.memberName,
+                targetMemberID: targetID,
+                targetName: memberNames[targetID] ?? "该成员",
+                excerpt: excerpt(turn.content, limit: 140)
+            ))
+            return
+        }
+        guard turn.kind == .response else { return }
+        pending.removeAll { challenge in
+            if outcome.closesChallengeIDs.contains(challenge.turnID) { return true }
+            // 必须按「回应者 == 被质疑者」且「回应对象 == 质疑者」配对，避免反驳 A 误判为已回应 B
+            guard turn.memberID == challenge.targetMemberID else { return false }
+            if let target = turn.targetMemberID {
+                return target == challenge.challengerID
+            }
+            return turn.citedTurnIDs.contains(challenge.turnID)
+        }
+    }
+
+    nonisolated private static func challengePriority(
+        _ challenge: PendingChallenge,
+        disagreements: [Disagreement]
+    ) -> Int {
+        for item in disagreements where item.relatedTurnIDs.contains(challenge.turnID) {
+            return severityRank(item.severity)
+        }
+        for item in disagreements
+        where item.positions.contains(where: { $0.memberID == challenge.challengerID })
+            && item.positions.contains(where: { $0.memberID == challenge.targetMemberID }) {
+            return severityRank(item.severity)
+        }
+        return 2
+    }
+
+    nonisolated private static func formatUnresolvedChallenges(
+        _ challenges: [PendingChallenge],
+        limit: Int = 8
+    ) -> String {
+        challenges.prefix(limit).map { challenge in
+            let status = challenge.forcedAttempts > 0
+                ? "（已补位 \(challenge.forcedAttempts) 次，仍未闭环）"
+                : "（尚未得到正面回应）"
+            return "- [T\(DateFormatting.shortID(challenge.turnID))] R\(challenge.roundIndex) "
+                + "\(challenge.challengerName) → \(challenge.targetName)：\(challenge.excerpt)\(status)"
+        }.joined(separator: "\n")
+    }
+
+    // MARK: - Summary Fallback
+
+    nonisolated private static func isUsableSummary(_ result: StructuredResult) -> Bool {
+        guard result.parseStrategy != .plainTextFallback,
+              result.parseStrategy != .sectionFallback else { return false }
+        let conclusion = result.finalConclusion.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasConclusion = !conclusion.isEmpty
+            && !conclusion.contains("主持人未给出单一结论")
+            && !conclusion.contains("请查看分项内容")
+        let hasItems = !result.consensus.isEmpty || !result.keyDisagreements.isEmpty
+            || !result.reasoningBasis.isEmpty || !result.risksAndOpenQuestions.isEmpty
+        return hasConclusion && hasItems
+    }
+
+    nonisolated private static func buildSummaryUserPrompt(
+        question: String,
+        transcript: String,
+        disagreementsText: String,
+        unresolvedText: String,
+        compact: Bool
+    ) -> String {
+        let disagreementBlock = compact ? String(disagreementsText.prefix(900)) : disagreementsText
+        let unresolvedBlock = compact ? String(unresolvedText.prefix(600)) : unresolvedText
+        return """
+        原始问题：\(question)
+
+        已识别分歧：
+        \(disagreementBlock)
+
+        未被回应的质疑清单（必须如实写入 keyDisagreements 或 risksAndOpenQuestions，不得假装已解决）：
+        \(unresolvedBlock)
+
+        全部发言记录（首轮 + 最近轮，节选）：
+        \(transcript)
+
+        请严格按系统提示中的 5 项 JSON Schema 输出。
+        """
+    }
+
+    /// 所有模型尝试均失败或解析为空时的本地确定性汇总：只取 turns / disagreements / 未闭环质疑的真实内容
+    nonisolated private static func buildLocalSummary(
+        question: String,
+        turns: [Turn],
+        disagreements: [Disagreement],
+        unresolvedChallenges: [PendingChallenge],
+        failedMemberIDs: Set<UUID>,
+        participants: [Member],
+        rawText: String
+    ) -> StructuredResult {
+        let succeeded = turns.filter {
+            $0.status == .succeeded && !$0.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        let initial = succeeded.filter { $0.roundIndex == 0 }
+        let consensusSource = initial.isEmpty ? succeeded : initial
+
+        let consensus = consensusSource
+            .sorted { $0.content.count > $1.content.count }
+            .prefix(3)
+            .map { "初轮判断摘要（\($0.memberName)）：\(excerpt($0.content, limit: 110))" }
+
+        let disagreementLines = disagreements.prefix(5).map { item in
+            "【\(item.severity.rawValue)】\(item.title)：\(excerpt(item.detail, limit: 140))"
+        }
+
+        let basisLines = succeeded
+            .sorted { $0.content.count > $1.content.count }
+            .prefix(4)
+            .map { "[\(DateFormatting.shortID($0.id))] \($0.memberName)(R\($0.roundIndex))：\(excerpt($0.content, limit: 140))" }
+
+        var riskLines = unresolvedChallenges.prefix(6).map { challenge in
+            "未闭环质疑：R\(challenge.roundIndex) \(challenge.challengerName) → \(challenge.targetName) "
+                + "[T\(DateFormatting.shortID(challenge.turnID))]：\(challenge.excerpt)"
+        }
+        let failedNames = participants.filter { failedMemberIDs.contains($0.id) }.map { $0.name }
+        if !failedNames.isEmpty {
+            riskLines.append("发言失败成员（代表性受限）：\(failedNames.joined(separator: "、"))")
+        }
+        if riskLines.isEmpty {
+            riskLines.append("主持人汇总服务暂不可用，以上条目仅基于实际发言与分歧记录，建议人工复核未决问题。")
+        }
+
+        var conclusion = "主持人汇总服务暂不可用，以下为基于实际发言的本地汇总：围绕「\(excerpt(question, limit: 60))」"
+            + "记录了 \(succeeded.count) 条成功发言、\(disagreements.count) 项已识别分歧、\(unresolvedChallenges.count) 条未闭环质疑。"
+        if let firstDisagreement = disagreementLines.first {
+            conclusion += " 核心分歧：\(firstDisagreement)"
+        } else if let firstConsensus = consensus.first {
+            conclusion += " 代表性判断：\(firstConsensus)"
+        }
+
+        let result = StructuredResult(
+            finalConclusion: conclusion,
+            consensus: consensus.isEmpty ? ["本场暂无可用发言，无法归纳共识。"] : consensus,
+            keyDisagreements: disagreementLines.isEmpty ? ["本场未识别到明确分歧。"] : disagreementLines,
+            reasoningBasis: basisLines.isEmpty ? ["本场暂无可用于推理依据的成功发言。"] : basisLines,
+            risksAndOpenQuestions: riskLines,
+            confidence: nil,
+            rawText: rawText,
+            parseStrategy: .plainTextFallback
+        )
+        var copy = result
+        copy.rawText = localSummaryRawText(result, fallback: rawText)
+        return copy
+    }
+
+    /// 将本地汇总序列化为严格 5 项 JSON 存入 rawText，保证「本地重新解析原文」不会把有效内容清空
+    nonisolated private static func localSummaryRawText(
+        _ result: StructuredResult,
+        fallback: String
+    ) -> String {
+        let payload: [String: Any] = [
+            "finalConclusion": result.finalConclusion,
+            "consensus": result.consensus,
+            "keyDisagreements": result.keyDisagreements,
+            "reasoningBasis": result.reasoningBasis,
+            "risksAndOpenQuestions": result.risksAndOpenQuestions
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]),
+              let text = String(data: data, encoding: .utf8) else {
+            return fallback.isEmpty ? result.finalConclusion : fallback
+        }
+        return text
     }
 
     // MARK: - Direction Validation
@@ -901,6 +1358,16 @@ actor DiscussionOrchestrator {
         return providers.first
     }
 
+    nonisolated private static func memberNameMap(for members: [Member]) -> [UUID: String] {
+        Dictionary(members.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
+    }
+
+    nonisolated private static func excerpt(_ text: String, limit: Int) -> String {
+        let cleaned = text.replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return String(cleaned.prefix(limit)) + (cleaned.count > limit ? "…" : "")
+    }
+
     private func accumulate(usage: inout UsageTotals, turn: Turn) {
         usage.promptTokens += turn.promptTokens ?? 0
         usage.completionTokens += turn.completionTokens ?? 0
@@ -982,6 +1449,41 @@ actor DiscussionOrchestrator {
 
 private struct TurnOutcome: Sendable {
     let turn: Turn
+    var closesChallengeIDs: Set<UUID> = []
+}
+
+private struct PendingChallenge: Sendable, Equatable {
+    let turnID: UUID
+    let roundIndex: Int
+    let challengerID: UUID
+    let challengerName: String
+    let targetMemberID: UUID
+    let targetName: String
+    let excerpt: String
+    var forcedAttempts: Int = 0
+}
+
+private struct OrchestrationState: Sendable {
+    var turns: [Turn] = []
+    var disagreements: [Disagreement] = []
+    var seenDisagreementKeys: Set<String> = []
+    var pendingChallenges: [PendingChallenge] = []
+    var usage = UsageTotals()
+    var summonCount: [UUID: Int] = [:]
+    var lastRole: [UUID: SummonMode] = [:]
+    var failedMemberIDs: Set<UUID> = []
+    var consecutiveEmptyRounds = 0
+}
+
+private struct ChallengeClosurePlan: Sendable {
+    var direction: HostDirection
+    var closesBySummonIndex: [[UUID]]
+    var forcedChallengeIDs: Set<UUID>
+}
+
+private struct RoundExecutionResult: Sendable {
+    var state: OrchestrationState
+    var shouldContinue: Bool
 }
 
 private struct ControlState {
