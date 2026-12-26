@@ -87,7 +87,7 @@ enum SpeechActClassifier {
     }
 
     static func classifyAll(turns: [Turn], members: [Member]) -> [UUID: SpeechAct] {
-        let nameByID = Dictionary(uniqueKeysWithValues: members.map { ($0.id, $0.name) },
+        let nameByID = Dictionary(members.map { ($0.id, $0.name) },
                                   uniquingKeysWith: { first, _ in first })
         return classifyAll(turns: turns, nameByID: nameByID)
     }
