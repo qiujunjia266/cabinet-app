@@ -890,6 +890,7 @@ actor DiscussionOrchestrator {
             members: participants,
             speechActs: state.speechActs,
             round: startRound,
+            minRound: startRound,
             sessionID: sessionID,
             existing: state.disagreements
         )
