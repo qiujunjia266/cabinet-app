@@ -8,6 +8,7 @@ final class DiscussionLiveViewModel {
     var activeTurnIDs: Set<UUID> = []
     var disagreements: [Disagreement] = []
     var result: StructuredResult?
+    var followUps: [FollowUpRecord] = []
     var currentPhase: DiscussionPhase = .initial
     var status: SessionStatus = .inProgress
     var hostDirective: String?
@@ -20,35 +21,91 @@ final class DiscussionLiveViewModel {
         guard activeSessionID != sessionID else { return }
         activeSessionID = sessionID
         let loaded = try? await container.sessionRepository.fetch(id: sessionID)
-        session = loaded
-        turns = loaded?.turns ?? []
-        disagreements = loaded?.disagreements ?? []
-        result = loaded?.result
-        status = loaded?.status ?? .inProgress
-        currentPhase = loaded?.phase ?? .initial
-
+        apply(snapshot: loaded)
+        guard let loaded else {
+            errorMessage = "无法读取讨论记录"
+            status = .failed
+            return
+        }
+        // 已完成 / 已终止 / 失败的会话不再自动重跑初轮，改为等待用户发起追问或二次辩论
         guard status != .completed, status != .failed, status != .terminated else { return }
         let allMembers = (try? await container.memberRepository.fetchAll()) ?? []
-        let selected = allMembers.filter { loaded?.participantIDs.contains($0.id) ?? true }
+        let selected = allMembers.filter { loaded.participantIDs.contains($0.id) }
         let chosen = selected.isEmpty ? allMembers : selected
         guard chosen.count >= 2,
-              let host = allMembers.first(where: { $0.id == loaded?.hostMemberID }) ?? chosen.first else {
+              let host = allMembers.first(where: { $0.id == loaded.hostMemberID }) ?? chosen.first else {
             errorMessage = "参与成员不足，无法开始讨论"
             status = .failed
             return
         }
         var config = container.settings.config
-        config.rounds = loaded?.roundsConfigured ?? config.rounds
+        config.rounds = loaded.roundsConfigured
         status = .inProgress
         try? await container.sessionRepository.updateStatus(.inProgress, for: sessionID)
 
         let stream = await container.orchestrator.run(
             sessionID: sessionID,
-            question: loaded?.question ?? "",
+            question: loaded.question,
             members: chosen,
             host: host,
             config: config
         )
+        consume(stream, sessionID: sessionID, container: container)
+    }
+
+    /// 围绕同一会话发起追问 / 二次辩论 / 补充质询，追加发言并更新结论。
+    func startFollowUp(sessionID: UUID, container: AppContainer, request: FollowUpRequest) async {
+        guard let snapshot = try? await container.sessionRepository.fetch(id: sessionID) else {
+            errorMessage = "无法读取讨论记录，请稍后重试"
+            return
+        }
+        guard status != .inProgress && status != .paused else {
+            errorMessage = "当前讨论仍在进行，请等待本轮结束后再发起追问"
+            return
+        }
+        do {
+            try await container.unlockVault()
+        } catch {
+            errorMessage = ErrorMessage.text(for: error)
+            return
+        }
+        let allMembers = (try? await container.memberRepository.fetchAll()) ?? []
+        let allowed = Set(snapshot.participantIDs)
+        var chosen = allMembers.filter { allowed.contains($0.id) || $0.id == snapshot.hostMemberID }
+        let requested = Set(request.targetMemberIDs)
+        for member in allMembers where requested.contains(member.id) && !chosen.contains(where: { $0.id == member.id }) {
+            chosen.append(member)
+        }
+        guard let host = allMembers.first(where: { $0.id == snapshot.hostMemberID }) ?? chosen.first else {
+            errorMessage = "主持人不存在，无法继续讨论"
+            return
+        }
+        var config = container.settings.config
+        config.rounds = snapshot.roundsConfigured
+        status = .inProgress
+        currentPhase = .followUp
+        errorMessage = nil
+        rateLimitHint = nil
+        hostDirective = nil
+
+        let stream = await container.orchestrator.continueSession(
+            sessionID: sessionID,
+            baseQuestion: snapshot.question,
+            members: chosen,
+            host: host,
+            config: config,
+            request: request,
+            snapshot: snapshot
+        )
+        consume(stream, sessionID: sessionID, container: container)
+    }
+
+    private func consume(
+        _ stream: AsyncThrowingStream<DiscussionEvent, Error>,
+        sessionID: UUID,
+        container: AppContainer
+    ) {
+        driverTask?.cancel()
         driverTask = Task { @MainActor [weak self] in
             guard let self else { return }
             do {
@@ -62,10 +119,7 @@ final class DiscussionLiveViewModel {
                 self.status = .failed
             }
             if let snapshot = try? await container.sessionRepository.fetch(id: sessionID) {
-                self.session = snapshot
-                self.turns = snapshot.turns
-                self.disagreements = snapshot.disagreements
-                self.result = snapshot.result
+                self.apply(snapshot: snapshot)
                 if snapshot.status == .completed || snapshot.status == .failed || snapshot.status == .terminated {
                     self.status = snapshot.status
                 }
@@ -94,6 +148,16 @@ final class DiscussionLiveViewModel {
 
     func reparse(_ updated: StructuredResult) {
         result = updated
+    }
+
+    private func apply(snapshot: SessionSnapshot?) {
+        session = snapshot
+        turns = snapshot?.turns ?? []
+        disagreements = snapshot?.disagreements ?? []
+        result = snapshot?.result
+        followUps = snapshot?.followUps ?? []
+        status = snapshot?.status ?? .inProgress
+        currentPhase = snapshot?.phase ?? .initial
     }
 
     private func handle(_ event: DiscussionEvent) {
@@ -128,10 +192,7 @@ final class DiscussionLiveViewModel {
             status = .terminated
             errorMessage = reason
         case .finished(let snapshot):
-            session = snapshot
-            turns = snapshot.turns
-            disagreements = snapshot.disagreements
-            result = snapshot.result
+            apply(snapshot: snapshot)
             status = snapshot.status
             currentPhase = .done
             activeTurnIDs.removeAll()
@@ -155,6 +216,7 @@ struct DiscussionLiveView: View {
     let sessionID: UUID
     @State private var viewModel = DiscussionLiveViewModel()
     @State private var showTerminateConfirm = false
+    @State private var showFollowUpComposer = false
     @State private var markdownFile: URL?
     @State private var jsonFile: URL?
     @State private var exportError: String?
@@ -175,13 +237,18 @@ struct DiscussionLiveView: View {
                         .padding()
                         .background(Theme.info.opacity(0.08), in: RoundedRectangle(cornerRadius: Theme.radiusSmall))
                     }
+                    if !viewModel.followUps.isEmpty {
+                        followUpsSection
+                    }
                     if !viewModel.disagreements.isEmpty {
                         disagreementsSection
                     }
                     if let result = viewModel.result {
-                        StructuredResultView(result: result) { updated in
-                            viewModel.reparse(updated)
-                        }
+                        StructuredResultView(
+                            result: result,
+                            onReparse: { updated in viewModel.reparse(updated) },
+                            onFollowUp: canStartFollowUp ? { showFollowUpComposer = true } : nil
+                        )
                     }
                     ForEach(viewModel.turns) { turn in
                         TurnCardView(
@@ -193,6 +260,21 @@ struct DiscussionLiveView: View {
                     }
                     if let error = viewModel.errorMessage {
                         Text(error).font(Theme.caption).foregroundStyle(Theme.danger)
+                    }
+                    if canStartFollowUp {
+                        Button {
+                            showFollowUpComposer = true
+                        } label: {
+                            HStack {
+                                Image(systemName: "bubble.left.and.bubble.right")
+                                Text("继续讨论此问题 / 指定角色二次辩论")
+                                    .fontWeight(.semibold)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding()
+                            .background(Theme.accent, in: RoundedRectangle(cornerRadius: Theme.radiusMedium))
+                            .foregroundStyle(.white)
+                        }
                     }
                 }
                 .padding()
@@ -224,9 +306,29 @@ struct DiscussionLiveView: View {
             ToolbarItem(placement: .bottomBar) {
                 if canControl {
                     Button("终止讨论", role: .destructive) { showTerminateConfirm = true }
+                } else if canStartFollowUp {
+                    HStack {
+                        Button { showFollowUpComposer = true } label: {
+                            Label("继续讨论", systemImage: "plus.bubble")
+                        }
+                        Spacer()
+                        if let markdownFile, let jsonFile {
+                            ShareLink(item: markdownFile) { Label("MD", systemImage: "square.and.arrow.up") }
+                            ShareLink(item: jsonFile) { Label("JSON", systemImage: "doc.badge.gearshape") }
+                        }
+                    }
                 } else if let markdownFile, let jsonFile {
                     ShareLink(item: markdownFile) { Label("导出 MD", systemImage: "square.and.arrow.up") }
                     ShareLink(item: jsonFile) { Label("导出 JSON", systemImage: "doc.badge.gearshape") }
+                }
+            }
+        }
+        .sheet(isPresented: $showFollowUpComposer) {
+            if let snapshot = viewModel.session {
+                FollowUpComposerView(session: snapshot) { request in
+                    Task {
+                        await viewModel.startFollowUp(sessionID: sessionID, container: container, request: request)
+                    }
                 }
             }
         }
@@ -253,7 +355,9 @@ struct DiscussionLiveView: View {
             await viewModel.start(sessionID: sessionID, container: container)
             defer {
                 viewModel.cancelDriver()
-                Task { await container.orchestrator.terminate(sessionID: sessionID) }
+                if viewModel.status == .inProgress || viewModel.status == .paused {
+                    Task { await container.orchestrator.terminate(sessionID: sessionID) }
+                }
             }
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
@@ -263,6 +367,10 @@ struct DiscussionLiveView: View {
 
     private var canControl: Bool {
         viewModel.status == .inProgress || viewModel.status == .paused
+    }
+
+    private var canStartFollowUp: Bool {
+        !canControl && (viewModel.session != nil)
     }
 
     private var header: some View {
@@ -280,12 +388,42 @@ struct DiscussionLiveView: View {
             if let question = viewModel.session?.question {
                 Text(question).font(Theme.sectionTitle)
             }
-            Text("已完成 \(viewModel.turns.filter { $0.status == .succeeded }.count) 条发言 · \(viewModel.disagreements.count) 项分歧")
+            Text("已完成 \(viewModel.turns.filter { $0.status == .succeeded }.count) 条发言 · \(viewModel.disagreements.count) 项分歧 · \(viewModel.followUps.count) 次追问")
                 .font(Theme.caption)
                 .foregroundStyle(Theme.secondaryText)
         }
         .padding()
         .background(Theme.card, in: RoundedRectangle(cornerRadius: Theme.radiusMedium))
+    }
+
+    private var followUpsSection: some View {
+        VStack(alignment: .leading, spacing: Theme.spacingTight) {
+            Text("追问与二次辩论记录（\(viewModel.followUps.count)）").font(Theme.sectionTitle)
+            ForEach(viewModel.followUps) { item in
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text(modeTitle(item.mode)).font(.subheadline.weight(.semibold))
+                        Spacer()
+                        Text("R\(item.startRound)–R\(item.endRound)")
+                            .font(Theme.caption2)
+                            .foregroundStyle(Theme.secondaryText)
+                    }
+                    if !item.targetMemberNames.isEmpty {
+                        Text("点名：\(item.targetMemberNames.joined(separator: "、"))")
+                            .font(Theme.caption)
+                            .foregroundStyle(Theme.info)
+                    }
+                    if !item.text.isEmpty {
+                        Text(item.text).font(Theme.caption).textSelection(.enabled)
+                    }
+                    Text(DateFormatting.string(from: item.createdAt))
+                        .font(Theme.caption2)
+                        .foregroundStyle(.tertiary)
+                }
+                .padding()
+                .background(Theme.card, in: RoundedRectangle(cornerRadius: Theme.radiusSmall))
+            }
+        }
     }
 
     private var disagreementsSection: some View {
@@ -303,6 +441,14 @@ struct DiscussionLiveView: View {
                 .padding()
                 .background(Theme.card, in: RoundedRectangle(cornerRadius: Theme.radiusSmall))
             }
+        }
+    }
+
+    private func modeTitle(_ mode: FollowUpMode) -> String {
+        switch mode {
+        case .question: return "继续追问"
+        case .debate: return "指定角色二次辩论"
+        case .challenge: return "指定角色补充质询"
         }
     }
 
