@@ -111,16 +111,26 @@ enum MemberPromptBuilder {
         """
     }
 
-    static func hostSummaryPrompt(question: String, failedSummary: String, unresolvedChallenges: String = "") -> String {
+    static func hostSummaryPrompt(
+        question: String,
+        failedSummary: String,
+        unresolvedChallenges: String = "",
+        priorConclusion: String = "",
+        closureStats: String = ""
+    ) -> String {
         let failureSection = failedSummary.isEmpty ? "" : "\n\n以下成员未能发言，不得替他们编造观点，仅可在风险项中说明代表性受限：\n\(failedSummary)\n"
         let unresolvedSection = unresolvedChallenges.isEmpty
             ? ""
-            : "\n\n以下质疑尚未得到被质疑者的正面回应，必须如实写入 keyDisagreements 或 risksAndOpenQuestions，不得假装已解决：\n\(unresolvedChallenges)\n"
+            : "\n\n以下质疑尚未得到被质疑者的正面回应，须按主题聚合成最多 2 条如实写入 keyDisagreements 或 risksAndOpenQuestions，不得假装已解决：\n\(unresolvedChallenges)\n"
+        let priorSection = priorConclusion.isEmpty
+            ? ""
+            : "\n\n上一版结论：\n\(priorConclusion)\n"
+        let statsSection = closureStats.isEmpty ? "" : "\n质疑闭环统计：\(closureStats)\n"
         return """
         你是本场内阁讨论的主持人与汇总人。基于全部发言、分歧记录与原始问题，输出最终结构化结论。
         必须严格输出一个 JSON 对象，不要输出 Markdown 围栏或额外说明。
 
-        原始问题：\(question)\(failureSection)\(unresolvedSection)
+        原始问题：\(question)\(failureSection)\(priorSection)\(statsSection)\(unresolvedSection)
 
         严格按以下 5 项输出（不得新增第六项）：
         {
@@ -134,9 +144,10 @@ enum MemberPromptBuilder {
         confidence 取值 0.0~1.0。所有内容必须来自实际发言，不得虚构未出现的论据。
         分类纪律：
         - consensus 仅列至少 2 位成员明确支持的共同判断；独立初轮的单方判断必须标为「代表性判断（非共识）」，不得写成共识。
-        - keyDisagreements 必须逐条覆盖尚未闭环的质疑（含「对双方 / 对全体」的多方质疑），并写明质疑者 → 被质疑者与 [T短ID]，不得用同一主轴换措辞重复充数。
+        - keyDisagreements 未闭环质疑按主题聚合成最多 2 条（含「对双方 / 对全体」的多方质疑），写明质疑者 → 被质疑者、[T短ID] 与已闭环/未闭环总数，不得用同一主轴换措辞重复充数。
         - reasoningBasis 提取发言中真实出现的「可检验依据 / 判据 / 检验方法」，不得直接粘贴整段发言或按字数取最长发言。
         - risksAndOpenQuestions 必须纳入未闭环质疑、各成员自述的反面情形，以及明确声明「前提失效后结论变化」的条目；若汇总服务不可用，须如实说明本地汇总口径。
+        - 增量更新纪律：必须逐项对照上一版给出「维持（附依据）/ 修正或翻转（附触发 [T短ID] 与成员）/ 新增 / 删除」；未闭环质疑按主题聚合最多 2 条并写明已闭环与未闭环总数；「结论不翻转」不算结论变化，不得据此复述首轮主轴。
         """
     }
 
@@ -190,7 +201,7 @@ enum MemberPromptBuilder {
           "hostNote": "主持人阶段小结（可选）"
         }
         规则：
-        - 本轮是新讨论而非收尾，converged 必须为 false，summons 不得为空。
+        - 若处于收尾语境，按未闭环质疑的实际闭环情况判断 converged；否则本轮是新讨论，converged 必须为 false，summons 不得为空。
         - 除用户已点名成员外，最多再补充 1~2 名成员，优先选此前立场对立或未充分发言者。
         - 点名不得自指（memberID == targetMemberID）；用户明确点名主持人时允许主持人以成员身份发言。
         - 优先输出最关键的 1~2 条新分歧，relatedTurnIDs 若记不全可输出 []。
