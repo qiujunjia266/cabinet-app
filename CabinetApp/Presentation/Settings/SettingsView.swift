@@ -31,7 +31,7 @@ struct SettingsView: View {
                 ), in: 10...300, step: 10)
                 Stepper("失败重试：\(draft.config.retryAttempts) 次", value: $draft.config.retryAttempts, in: 0...5)
                 Stepper("上下文字符预算：\(draft.config.transcriptCharBudget)", value: $draft.config.transcriptCharBudget, in: 4000...24000, step: 2000)
-                Text("上下文按字符预算 12,000 默认裁剪，采用初轮全保留 + 最近轮优先，不做 tokenizer 计算。")
+                Text("上下文按当前字符预算 \(draft.config.transcriptCharBudget) 裁剪，采用初轮全保留 + 最近轮优先，不做 tokenizer 计算。")
                     .font(Theme.caption)
                     .foregroundStyle(Theme.secondaryText)
             }
