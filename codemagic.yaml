@@ -32,8 +32,10 @@ workflows:
           mkdir -p Payload
           cp -R "build/Build/Products/${CONFIGURATION}-iphoneos/CabinetApp.app" Payload/
           zip -qry CabinetApp-unsigned.ipa Payload
-          unzip -l CabinetApp-unsigned.ipa | grep -q 'Payload/CabinetApp.app/Info.plist'
-          file "build/Build/Products/${CONFIGURATION}-iphoneos/CabinetApp.app/CabinetApp" | grep -q arm64
+          unzip -l CabinetApp-unsigned.ipa > /tmp/ipa_list.txt
+          grep -q 'Payload/CabinetApp.app/Info.plist' /tmp/ipa_list.txt
+          file "build/Build/Products/${CONFIGURATION}-iphoneos/CabinetApp.app/CabinetApp" > /tmp/app_arch.txt
+          grep -q arm64 /tmp/app_arch.txt
     artifacts:
       - CabinetApp-unsigned.ipa
       - /tmp/xcodebuild_logs/*.log
