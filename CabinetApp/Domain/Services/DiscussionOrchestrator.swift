@@ -71,6 +71,66 @@ actor DiscussionOrchestrator {
         return stream
     }
 
+    /// 围绕同一会话继续讨论：可自由追问，也可点名任意一名或多名角色发起二次辩论 / 补充质询。
+    /// 复用全部历史发言、分歧与用量，追加新一轮发言并重新生成严格 5 项结论。
+    func continueSession(
+        sessionID: UUID,
+        baseQuestion: String,
+        members: [Member],
+        host: Member,
+        config: DiscussionConfig,
+        request: FollowUpRequest,
+        snapshot: SessionSnapshot
+    ) -> AsyncThrowingStream<DiscussionEvent, Error> {
+        // 已有在途讨论时拒绝并发覆盖，避免控制状态与事件流错乱
+        if control[sessionID] != nil {
+            let busyBox = StreamBox()
+            let busyStream = AsyncThrowingStream<DiscussionEvent, Error> { continuation in
+                busyBox.attach(continuation)
+            }
+            busyBox.yield(.terminated(reason: "当前讨论仍在进行，请等待本轮结束后再发起追问"))
+            busyBox.finish()
+            return busyStream
+        }
+        let box = StreamBox()
+        control[sessionID] = ControlState(box: box)
+        let stream = AsyncThrowingStream<DiscussionEvent, Error> { continuation in
+            box.attach(continuation)
+        }
+        let driver = Task { [self] in
+            defer {
+                if control[sessionID]?.box === box {
+                    control.removeValue(forKey: sessionID)
+                }
+            }
+            do {
+                try await executeContinuation(
+                    sessionID: sessionID,
+                    baseQuestion: baseQuestion,
+                    members: members,
+                    host: host,
+                    config: config,
+                    request: request,
+                    snapshot: snapshot,
+                    box: box
+                )
+                box.finish()
+            } catch is CancellationError {
+                await finalizeTerminated(sessionID: sessionID)
+                box.yield(.terminated(reason: "追问讨论已终止，历史发言与结论保留"))
+                box.finish()
+            } catch {
+                await finalizeFailed(sessionID: sessionID)
+                box.yield(.terminated(reason: error.localizedDescription))
+                box.finish(throwing: error)
+            }
+        }
+        if control[sessionID]?.box === box {
+            control[sessionID]?.driverTask = driver
+        }
+        return stream
+    }
+
     func pause(sessionID: UUID) {
         guard var state = control[sessionID] else { return }
         state.isPaused = true
@@ -213,6 +273,36 @@ actor DiscussionOrchestrator {
         }
 
         // MARK: 阶段 C：结构化汇总（多轮降级 + 本地确定性兜底）
+        _ = try await generateAndPersistSummary(
+            sessionID: sessionID,
+            question: question,
+            state: state,
+            participants: participants,
+            host: host,
+            providers: providers,
+            config: config,
+            box: box
+        )
+        if let snapshot = try? await sessionRepository.fetch(id: sessionID) {
+            box.yield(.finished(snapshot))
+        } else {
+            box.yield(.phaseChanged(.done))
+        }
+        _ = defaultProvider
+    }
+
+    // MARK: - Shared Summary Stage
+
+    private func generateAndPersistSummary(
+        sessionID: UUID,
+        question: String,
+        state: OrchestrationState,
+        participants: [Member],
+        host: Member,
+        providers: [ProviderConfig],
+        config: DiscussionConfig,
+        box: StreamBox
+    ) async throws -> StructuredResult {
         try await waitIfPaused(sessionID: sessionID)
         box.yield(.phaseChanged(.summary))
         try? await writer.updatePhase(.summary, for: sessionID)
@@ -285,14 +375,8 @@ actor DiscussionOrchestrator {
             rawText: lastRawText
         )
         box.yield(.summaryParsed(finalResult))
-
         try? await writer.finalizeSession(sessionID, result: finalResult, status: .completed, usage: state.usage)
-        if let snapshot = try? await sessionRepository.fetch(id: sessionID) {
-            box.yield(.finished(snapshot))
-        } else {
-            box.yield(.phaseChanged(.done))
-        }
-        _ = defaultProvider
+        return finalResult
     }
 
     // MARK: - Inquiry Round
@@ -461,17 +545,70 @@ actor DiscussionOrchestrator {
             return RoundExecutionResult(state: state, shouldContinue: true)
         }
 
+        let batch = await runSummonBatch(
+            sessionID: sessionID,
+            round: round,
+            phase: .inquiry,
+            question: question,
+            participants: participants,
+            providers: providers,
+            config: config,
+            state: state,
+            summons: direction.summons,
+            roundDisagreements: roundDisagreements,
+            closesBySummonIndex: plan.closesBySummonIndex,
+            box: box
+        )
+        state = batch.state
+        let summonOutcomes = batch.outcomes
+
+        if roundDisagreements.isEmpty {
+            state.consecutiveEmptyRounds += 1
+        } else {
+            state.consecutiveEmptyRounds = 0
+        }
+
+        if !isClosingRound {
+            let roundFailures = summonOutcomes.filter { $0.turn.status == .failed }.count
+            if roundFailures > summonOutcomes.count / 2 && roundFailures >= 2 {
+                box.yield(.hostDirective("本轮失败率过高，结论代表性受限，即将进入汇总。"))
+                return RoundExecutionResult(state: state, shouldContinue: false)
+            }
+            if state.consecutiveEmptyRounds >= 2 {
+                return RoundExecutionResult(state: state, shouldContinue: false)
+            }
+        }
+        return RoundExecutionResult(state: state, shouldContinue: true)
+    }
+
+    /// 批量执行一轮点名发言，并统一维护 usage / 质疑闭环 / 失败成员状态。
+    private func runSummonBatch(
+        sessionID: UUID,
+        round: Int,
+        phase: DiscussionPhase,
+        question: String,
+        participants: [Member],
+        providers: [ProviderConfig],
+        config: DiscussionConfig,
+        state: OrchestrationState,
+        summons: [Summon],
+        roundDisagreements: [Disagreement],
+        closesBySummonIndex: [[UUID]],
+        box: StreamBox
+    ) async -> BatchResult {
+        var state = state
+        let memberNames = Self.memberNameMap(for: participants)
         let turnsSnapshot = state.turns
         let summonOutcomes = await withTaskGroup(of: TurnOutcome.self) { group in
-            for (summonIndex, summon) in direction.summons.enumerated() {
-                let closes = plan.closesBySummonIndex.indices.contains(summonIndex)
-                    ? plan.closesBySummonIndex[summonIndex] : []
+            for (summonIndex, summon) in summons.enumerated() {
+                let closes = closesBySummonIndex.indices.contains(summonIndex)
+                    ? closesBySummonIndex[summonIndex] : []
                 group.addTask { [self] in
                     guard let member = participants.first(where: { $0.id == summon.memberID }) else {
                         let skipped = Turn(
                             id: UUID(),
                             sessionID: sessionID,
-                            phase: .inquiry,
+                            phase: phase,
                             roundIndex: round,
                             memberID: summon.memberID,
                             memberName: "未知成员",
@@ -497,12 +634,13 @@ actor DiscussionOrchestrator {
                         relatedDisagreement = nil
                     }
                     let targetQuote = Self.targetExcerpt(for: summon.targetMemberID, in: turnsSnapshot)
-                    let userPrompt = Self.buildSummonUserPrompt(
+                    let userPrompt = Self.buildFollowUpAwareSummonPrompt(
                         question: question,
                         disagreement: relatedDisagreement,
                         targetQuote: targetQuote,
                         instruction: summon.instruction,
-                        mode: summon.mode
+                        mode: summon.mode,
+                        recentTurns: turnsSnapshot
                     )
                     let provider = Self.resolveProvider(for: member, providers: providers)
                     let outcome = await self.performTurn(
@@ -516,7 +654,7 @@ actor DiscussionOrchestrator {
                             instruction: summon.instruction
                         ),
                         userPrompt: userPrompt,
-                        phase: .inquiry,
+                        phase: phase,
                         roundIndex: round,
                         kind: summon.mode == .challenge ? .challenge : .response,
                         targetMemberID: summon.targetMemberID,
@@ -547,35 +685,433 @@ actor DiscussionOrchestrator {
             }
             Self.reconcilePendingChallenges(&state.pendingChallenges, with: outcome, memberNames: memberNames)
         }
-        // 仅当强制回应实际成功时消耗闭环额度，网络失败不扣减额度
+        // 仅当点名回应实际成功时消耗闭环额度，网络失败不扣减额度
         let succeededForcedChallengeIDs = Set(
             summonOutcomes.filter { $0.turn.status == .succeeded }
                 .flatMap { $0.closesChallengeIDs }
         )
-        for challengeID in plan.forcedChallengeIDs where succeededForcedChallengeIDs.contains(challengeID) {
+        for challengeID in closesBySummonIndex.flatMap({ $0 }) where succeededForcedChallengeIDs.contains(challengeID) {
             if let index = state.pendingChallenges.firstIndex(where: { $0.turnID == challengeID }) {
                 state.pendingChallenges[index].forcedAttempts += 1
             }
         }
         try? await writer.updateUsage(state.usage, for: sessionID)
+        return BatchResult(state: state, outcomes: summonOutcomes)
+    }
 
-        if roundDisagreements.isEmpty {
-            state.consecutiveEmptyRounds += 1
+    // MARK: - Continuation Orchestration
+
+    private func executeContinuation(
+        sessionID: UUID,
+        baseQuestion: String,
+        members: [Member],
+        host: Member,
+        config: DiscussionConfig,
+        request: FollowUpRequest,
+        snapshot: SessionSnapshot,
+        box: StreamBox
+    ) async throws {
+        let providers = (try? await providerRepository.fetchAll()) ?? []
+        guard !providers.isEmpty else { throw NetworkError.allMembersFailed(count: 0) }
+        let requestedIDs = Set(request.targetMemberIDs)
+        var participants = members.filter { $0.isEnabled || $0.id == host.id || requestedIDs.contains($0.id) }
+        participants.sort { $0.sortOrder < $1.sortOrder }
+        guard participants.count >= 2 else { throw NetworkError.allMembersFailed(count: participants.count) }
+        let memberNames = Self.memberNameMap(for: participants)
+        let lockedIDs = request.targetMemberIDs.filter { memberNames[$0] != nil }
+
+        var state = OrchestrationState()
+        state.turns = snapshot.turns
+        state.disagreements = snapshot.disagreements
+        state.seenDisagreementKeys = Set(snapshot.disagreements.map { "\($0.title)|\($0.detail)" })
+        state.usage = snapshot.usage
+        state.pendingChallenges = Self.rebuildPendingChallenges(from: snapshot.turns, memberNames: memberNames)
+        for turn in snapshot.turns where turn.status == .succeeded {
+            state.summonCount[turn.memberID, default: 0] += 1
+            state.lastRole[turn.memberID] = turn.kind == .challenge ? .challenge : .response
+        }
+        let startRound = (snapshot.turns.map { $0.roundIndex }.max() ?? 0) + 1
+        let priorConclusion = Self.formatPriorConclusion(snapshot.result)
+
+        try await waitIfPaused(sessionID: sessionID)
+        box.yield(.phaseChanged(.followUp))
+        try? await writer.updatePhase(.followUp, for: sessionID)
+        try? await writer.updateStatus(.inProgress, for: sessionID)
+
+        let modeTitle: String
+        switch request.mode {
+        case .question: modeTitle = "继续追问"
+        case .debate: modeTitle = "指定角色二次辩论"
+        case .challenge: modeTitle = "指定角色补充质询"
+        }
+        box.yield(.hostDirective(
+            "\(modeTitle)开始：\(request.trimmedText.isEmpty ? "围绕原问题与上一版结论展开新一轮讨论" : request.trimmedText)"
+        ))
+
+        let directSummons = Self.buildDirectSummons(
+            request: request,
+            participants: participants,
+            lockedIDs: lockedIDs,
+            priorConclusion: priorConclusion,
+            round: startRound
+        )
+
+        let direction: HostDirection
+        if request.mode == .question && lockedIDs.isEmpty {
+            direction = await requestHostFollowUpDirection(
+                sessionID: sessionID,
+                baseQuestion: baseQuestion,
+                request: request,
+                priorConclusion: priorConclusion,
+                participants: participants,
+                host: host,
+                providers: providers,
+                config: config,
+                state: state,
+                round: startRound,
+                box: box
+            )
         } else {
-            state.consecutiveEmptyRounds = 0
+            var summons = directSummons
+            // 仅点名 1 位角色时自动配一名对立者，保证形成真实互动而非独白
+            if summons.count == 1, let sole = summons.first,
+               let opponent = Self.pickOpponent(for: sole.memberID, participants: participants, state: state) {
+                let instruction = "二次辩论：针对 \(memberNames[sole.memberID] ?? "该成员") 的立场提出尖锐但建设性的质询，指出其前提假设或证据缺口。"
+                    + (request.trimmedText.isEmpty ? "" : "\n用户补充要求：\(request.trimmedText)")
+                summons.append(Summon(
+                    memberID: opponent.id,
+                    mode: .challenge,
+                    targetMemberID: sole.memberID,
+                    aboutDisagreementIndex: nil,
+                    instruction: instruction
+                ))
+            }
+            direction = HostDirection(
+                disagreements: [],
+                summons: summons,
+                converged: false,
+                hostNote: "已按用户指定的 \(summons.count) 位角色发起\(modeTitle)。"
+            )
         }
 
-        if !isClosingRound {
-            let roundFailures = summonOutcomes.filter { $0.turn.status == .failed }.count
-            if roundFailures > summonOutcomes.count / 2 && roundFailures >= 2 {
-                box.yield(.hostDirective("本轮失败率过高，结论代表性受限，即将进入汇总。"))
-                return RoundExecutionResult(state: state, shouldContinue: false)
+        let roundDisagreements = Self.makeDisagreements(
+            from: direction.disagreements,
+            round: startRound,
+            sessionID: sessionID,
+            turns: state.turns,
+            eligibleMembers: participants
+        )
+        let uniqueDisagreements = roundDisagreements.filter {
+            state.seenDisagreementKeys.insert("\($0.title)|\($0.detail)").inserted
+        }
+        state.disagreements.append(contentsOf: uniqueDisagreements)
+        try? await writer.replaceDisagreements(uniqueDisagreements, for: sessionID, round: startRound)
+        box.yield(.disagreementsIdentified(uniqueDisagreements))
+        box.yield(.hostDirective(direction.hostNote))
+
+        let firstBatch = await runSummonBatch(
+            sessionID: sessionID,
+            round: startRound,
+            phase: .followUp,
+            question: baseQuestion,
+            participants: participants,
+            providers: providers,
+            config: config,
+            state: state,
+            summons: direction.summons,
+            roundDisagreements: uniqueDisagreements,
+            closesBySummonIndex: Array(repeating: [], count: direction.summons.count),
+            box: box
+        )
+        state = firstBatch.state
+
+        // 二次辩论：每位被质询者必须在下一轮正面回应，形成「质询 → 回应」闭环
+        if request.mode == .debate && lockedIDs.count >= 2 {
+            let responseSummons: [Summon] = direction.summons.compactMap { summon in
+                guard let challengedID = summon.targetMemberID,
+                      let challengerName = memberNames[summon.memberID],
+                      memberNames[challengedID] != nil else { return nil }
+                let instruction = "正面回应 \(challengerName) 在 R\(startRound) 的质询，针对其前提假设与证据缺口给出可检验依据，不得回避；如对方论证仍有漏洞，请进一步追问。"
+                return Summon(
+                    memberID: challengedID,
+                    mode: .response,
+                    targetMemberID: summon.memberID,
+                    aboutDisagreementIndex: nil,
+                    instruction: instruction
+                )
             }
-            if state.consecutiveEmptyRounds >= 2 {
-                return RoundExecutionResult(state: state, shouldContinue: false)
+            let challengeIDsByResponse = responseSummons.map { responseSummon in
+                state.pendingChallenges.filter {
+                    $0.challengerID == responseSummon.targetMemberID
+                        && $0.targetMemberID == responseSummon.memberID
+                        && $0.roundIndex == startRound
+                }.map { $0.turnID }
+            }
+            if !responseSummons.isEmpty {
+                box.yield(.hostDirective("进入正面回应轮：被质询成员逐一回应上一轮质疑，不得跳过。"))
+                let secondBatch = await runSummonBatch(
+                    sessionID: sessionID,
+                    round: startRound + 1,
+                    phase: .followUp,
+                    question: baseQuestion,
+                    participants: participants,
+                    providers: providers,
+                    config: config,
+                    state: state,
+                    summons: responseSummons,
+                    roundDisagreements: [],
+                    closesBySummonIndex: challengeIDsByResponse,
+                    box: box
+                )
+                state = secondBatch.state
             }
         }
-        return RoundExecutionResult(state: state, shouldContinue: true)
+
+        _ = try await generateAndPersistSummary(
+            sessionID: sessionID,
+            question: baseQuestion,
+            state: state,
+            participants: participants,
+            host: host,
+            providers: providers,
+            config: config,
+            box: box
+        )
+
+        let endRound = state.turns.map { $0.roundIndex }.max() ?? startRound
+        let record = FollowUpRecord(
+            id: UUID(),
+            createdAt: Date(),
+            mode: request.mode,
+            targetMemberNames: lockedIDs.compactMap { memberNames[$0] },
+            text: request.trimmedText,
+            startRound: startRound,
+            endRound: endRound
+        )
+        try? await writer.appendFollowUp(record, to: sessionID)
+        if let snapshot = try? await sessionRepository.fetch(id: sessionID) {
+            box.yield(.finished(snapshot))
+        } else {
+            box.yield(.phaseChanged(.done))
+        }
+    }
+
+    private func requestHostFollowUpDirection(
+        sessionID: UUID,
+        baseQuestion: String,
+        request: FollowUpRequest,
+        priorConclusion: String,
+        participants: [Member],
+        host: Member,
+        providers: [ProviderConfig],
+        config: DiscussionConfig,
+        state: OrchestrationState,
+        round: Int,
+        box: StreamBox
+    ) async -> HostDirection {
+        _ = box
+        let transcript = formatTranscript(turns: state.turns, budget: config.transcriptCharBudget)
+        let systemPrompt = MemberPromptBuilder.followUpDirectionPrompt(
+            members: participants,
+            baseQuestion: baseQuestion,
+            userFollowUp: request.trimmedText,
+            priorConclusion: priorConclusion,
+            lockedMemberIDs: []
+        )
+        let userPrompt = """
+        原始问题：\(baseQuestion)
+        用户追问：\(request.trimmedText.isEmpty ? "（请围绕上一版结论中最关键的分歧继续推进）" : request.trimmedText)
+        上一版结论：
+        \(priorConclusion)
+
+        全部历史发言（节选）：
+        \(transcript)
+        """
+        let hostProvider = Self.resolveProvider(for: host, providers: providers)
+        var raw: HostDirection?
+        do {
+            let text = try await callHost(
+                provider: hostProvider,
+                host: host,
+                config: config,
+                systemPrompt: systemPrompt,
+                userPrompt: userPrompt,
+                temperature: 0.3,
+                maxTokens: 3072,
+                expectsJSON: true
+            )
+            raw = parseDirection(text)
+            if raw == nil {
+                let retryPrompt = systemPrompt
+                    + "\n\n重要：上一次输出未能解析。请重新输出简短、完整、可解析的 JSON：disagreements 最多 1 条、summons 最多 2 条，relatedTurnIDs 可为 []，UUID 必须原样复制白名单。"
+                let retryText = try await callHost(
+                    provider: hostProvider,
+                    host: host,
+                    config: config,
+                    systemPrompt: retryPrompt,
+                    userPrompt: userPrompt,
+                    temperature: 0.1,
+                    maxTokens: 3072,
+                    expectsJSON: true
+                )
+                raw = parseDirection(retryText)
+            }
+        } catch let error as NetworkError {
+            if case .unauthorized = error, let hostProvider {
+                vault.invalidate(account: hostProvider.keychainAccount)
+            }
+        } catch {
+            // 交给本地确定性兜底
+        }
+
+        var followUpConfig = config
+        followUpConfig.allowHostSelfSummon = true
+        followUpConfig.maxSummonsPerRound = max(2, config.maxSummonsPerRound)
+        let base = raw ?? DisagreementHeuristic.fallbackDirection(
+            sessionID: sessionID,
+            round: round,
+            turns: state.turns,
+            eligibleMembers: participants,
+            host: host,
+            maxSummons: 3,
+            allowHostSelfSummon: true
+        )
+        var validated = validateDirection(
+            base,
+            eligibleMembers: participants,
+            host: host,
+            turns: state.turns,
+            round: round,
+            sessionID: sessionID,
+            config: followUpConfig,
+            summonCount: state.summonCount,
+            lastRole: state.lastRole,
+            failedMemberIDs: state.failedMemberIDs
+        )
+        validated.converged = false
+        if validated.summons.isEmpty {
+            let leastUsed = participants
+                .filter { !state.failedMemberIDs.contains($0.id) }
+                .sorted { (state.summonCount[$0.id] ?? 0) < (state.summonCount[$1.id] ?? 0) }
+                .prefix(2)
+            validated.summons = leastUsed.map { member in
+                Summon(
+                    memberID: member.id,
+                    mode: .response,
+                    targetMemberID: nil,
+                    aboutDisagreementIndex: nil,
+                    instruction: "针对用户的追问与上一版结论，给出更新后的判断与可检验依据。"
+                )
+            }
+        }
+        if validated.hostNote?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true {
+            validated.hostNote = "主持人已围绕追问重新点名，继续展开讨论。"
+        }
+        return validated
+    }
+
+    nonisolated private static func buildDirectSummons(
+        request: FollowUpRequest,
+        participants: [Member],
+        lockedIDs: [UUID],
+        priorConclusion: String,
+        round: Int
+    ) -> [Summon] {
+        _ = round
+        let byID = Dictionary(participants.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let ordered = lockedIDs.compactMap { byID[$0] }
+        guard !ordered.isEmpty else { return [] }
+        let userText = request.trimmedText
+        let conclusionLine = priorConclusion.isEmpty ? "" : "\n上一版结论要点：\(String(priorConclusion.prefix(700)))"
+
+        switch request.mode {
+        case .debate:
+            if ordered.count >= 2 {
+                return ordered.enumerated().map { index, member in
+                    let opponent = ordered[(index + 1) % ordered.count]
+                    let instruction = "二次辩论：围绕原始问题与上一版结论展开交叉质询。\(conclusionLine)\n"
+                        + "请针对 \(opponent.name) 的立场提出尖锐但建设性的质疑，指出其前提假设、证据缺口或反面情形。"
+                        + (userText.isEmpty ? "" : "\n用户补充要求：\(userText)")
+                    return Summon(
+                        memberID: member.id,
+                        mode: .challenge,
+                        targetMemberID: opponent.id,
+                        aboutDisagreementIndex: nil,
+                        instruction: instruction
+                    )
+                }
+            }
+            let member = ordered[0]
+            return [Summon(
+                memberID: member.id,
+                mode: .response,
+                targetMemberID: nil,
+                aboutDisagreementIndex: nil,
+                instruction: "二次辩论（单角色深化）：\(userText.isEmpty ? "针对上一版结论中最关键的分歧给出更完整的论证与可检验依据" : userText)\(conclusionLine)"
+            )]
+        case .challenge:
+            return ordered.map { member in
+                let instruction = "补充质询：请基于原始问题与上一版结论，提出此前被忽略的关键质疑、反面情形或补充判断，并给出可检验依据。"
+                    + (userText.isEmpty ? "" : "\n用户具体要求：\(userText)")
+                    + conclusionLine
+                return Summon(
+                    memberID: member.id,
+                    mode: .challenge,
+                    targetMemberID: nil,
+                    aboutDisagreementIndex: nil,
+                    instruction: instruction
+                )
+            }
+        case .question:
+            return ordered.map { member in
+                let instruction = "针对用户的追问正面作答，结合此前立场给出更新后的判断与依据。"
+                    + (userText.isEmpty ? "" : "\n用户追问：\(userText)")
+                    + conclusionLine
+                return Summon(
+                    memberID: member.id,
+                    mode: .response,
+                    targetMemberID: nil,
+                    aboutDisagreementIndex: nil,
+                    instruction: instruction
+                )
+            }
+        }
+    }
+
+    nonisolated private static func pickOpponent(
+        for memberID: UUID,
+        participants: [Member],
+        state: OrchestrationState
+    ) -> Member? {
+        if let disagreement = state.disagreements.last(where: { $0.positions.contains(where: { $0.memberID == memberID }) }),
+           let opponentPosition = disagreement.positions.first(where: { $0.memberID != memberID }),
+           let opponent = participants.first(where: { $0.id == opponentPosition.memberID }) {
+            return opponent
+        }
+        return participants.first { $0.id != memberID && !state.failedMemberIDs.contains($0.id) }
+            ?? participants.first { $0.id != memberID }
+    }
+
+    nonisolated private static func rebuildPendingChallenges(
+        from turns: [Turn],
+        memberNames: [UUID: String]
+    ) -> [PendingChallenge] {
+        var pending: [PendingChallenge] = []
+        for turn in turns where turn.status == .succeeded {
+            reconcilePendingChallenges(&pending, with: TurnOutcome(turn: turn), memberNames: memberNames)
+        }
+        return pending
+    }
+
+    nonisolated private static func formatPriorConclusion(_ result: StructuredResult?) -> String {
+        guard let result else { return "" }
+        return """
+        最终结论：\(result.finalConclusion)
+        主要共识：\(result.consensus.joined(separator: "；"))
+        关键分歧：\(result.keyDisagreements.joined(separator: "；"))
+        推理依据：\(result.reasoningBasis.joined(separator: "；"))
+        风险与待确认：\(result.risksAndOpenQuestions.joined(separator: "；"))
+        """
     }
 
     // MARK: - Turn Execution
@@ -1334,15 +1870,19 @@ actor DiscussionOrchestrator {
         return "[T\(DateFormatting.shortID(turn.id))] \(turn.memberName)：\(body)"
     }
 
-    nonisolated private static func buildSummonUserPrompt(
+    nonisolated private static func buildFollowUpAwareSummonPrompt(
         question: String,
         disagreement: Disagreement?,
         targetQuote: String,
         instruction: String,
-        mode: SummonMode
+        mode: SummonMode,
+        recentTurns: [Turn]
     ) -> String {
         let disagreementText = disagreement.map { "分歧主题：\($0.title)\n分歧实质：\($0.detail)" } ?? "分歧主题：观点交叉核对"
         let modeText = mode == .challenge ? "请提出质询" : "请正面回应"
+        let recent = recentTurns.suffix(4).map { turn in
+            "[\(DateFormatting.shortID(turn.id))] \(turn.memberName)(R\(turn.roundIndex))：\(excerpt(turn.content, limit: 220))"
+        }.joined(separator: "\n")
         return """
         原始问题：\(question)
 
@@ -1350,6 +1890,9 @@ actor DiscussionOrchestrator {
 
         目标成员原话引用：
         \(targetQuote)
+
+        最近讨论要点（供承接上下文，不要逐条复述）：
+        \(recent.isEmpty ? "（无）" : recent)
 
         主持人指令：\(instruction)
         \(modeText)，并给出可检验的推理依据。
@@ -1407,6 +1950,8 @@ actor DiscussionOrchestrator {
 
     private func finalizeTerminated(sessionID: UUID) async {
         let snapshot = try? await sessionRepository.fetch(id: sessionID)
+        // 已完成并落盘的结论不得被退出/取消动作降级为「已终止」
+        if snapshot?.status == .completed { return }
         try? await writer.finalizeSession(
             sessionID,
             result: snapshot?.result,
@@ -1492,6 +2037,11 @@ private struct ChallengeClosurePlan: Sendable {
 private struct RoundExecutionResult: Sendable {
     var state: OrchestrationState
     var shouldContinue: Bool
+}
+
+private struct BatchResult: Sendable {
+    var state: OrchestrationState
+    var outcomes: [TurnOutcome]
 }
 
 private struct ControlState {
