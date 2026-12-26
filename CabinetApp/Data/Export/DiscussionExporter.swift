@@ -14,6 +14,12 @@ enum DiscussionExporter {
             let latency: TimeInterval
             let promptTokens: Int?
             let completionTokens: Int?
+            let detectedIntent: String
+            let targetScope: String
+            let targetMemberNames: [String]
+            let addressedMemberNames: [String]
+            let referencedTurnIDs: [String]
+            let declaresConclusionUpdate: Bool
         }
 
         struct ExportDisagreement: Codable, Sendable {
@@ -21,6 +27,7 @@ enum DiscussionExporter {
             let detail: String
             let severity: String
             let positions: [String]
+            let relatedTurnIDs: [String]
         }
 
         struct ExportResult: Codable, Sendable {
@@ -56,7 +63,12 @@ enum DiscussionExporter {
     }
 
     static func makeDocument(from snapshot: SessionSnapshot) -> ExportDocument {
-        ExportDocument(
+        let nameByID = Dictionary(
+            uniqueKeysWithValues: snapshot.turns.map { ($0.memberID, $0.memberName) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let speechActs = SpeechActClassifier.classifyAll(turns: snapshot.turns, nameByID: nameByID)
+        return ExportDocument(
             title: snapshot.title,
             question: snapshot.question,
             createdAt: snapshot.createdAt,
@@ -64,18 +76,25 @@ enum DiscussionExporter {
             status: snapshot.status.rawValue,
             hostMemberName: snapshot.hostMemberName,
             roundsConfigured: snapshot.roundsConfigured,
-            turns: snapshot.turns.map {
-                ExportDocument.ExportTurn(
-                    id: $0.id,
-                    phase: $0.phase.rawValue,
-                    roundIndex: $0.roundIndex,
-                    memberName: $0.memberName,
-                    kind: $0.kind.rawValue,
-                    status: $0.status.rawValue,
-                    content: $0.content,
-                    latency: $0.latency,
-                    promptTokens: $0.promptTokens,
-                    completionTokens: $0.completionTokens
+            turns: snapshot.turns.map { turn in
+                let act = speechActs[turn.id]
+                return ExportDocument.ExportTurn(
+                    id: turn.id,
+                    phase: turn.phase.rawValue,
+                    roundIndex: turn.roundIndex,
+                    memberName: turn.memberName,
+                    kind: turn.kind.rawValue,
+                    status: turn.status.rawValue,
+                    content: turn.content,
+                    latency: turn.latency,
+                    promptTokens: turn.promptTokens,
+                    completionTokens: turn.completionTokens,
+                    detectedIntent: act?.intent.rawValue ?? "unclassified",
+                    targetScope: act?.targetScope.rawValue ?? "unspecified",
+                    targetMemberNames: (act?.mentionedMemberIDs ?? []).compactMap { nameByID[$0] },
+                    addressedMemberNames: (act?.addressedChallengerIDs ?? []).compactMap { nameByID[$0] },
+                    referencedTurnIDs: (act?.referencedTurnIDs ?? []).map { "T\(DateFormatting.shortID($0))" },
+                    declaresConclusionUpdate: act?.declaresConclusionUpdate ?? false
                 )
             },
             disagreements: snapshot.disagreements.map {
@@ -83,7 +102,8 @@ enum DiscussionExporter {
                     title: $0.title,
                     detail: $0.detail,
                     severity: $0.severity.rawValue,
-                    positions: $0.positions.map { "\($0.memberName)：\($0.stance)" }
+                    positions: $0.positions.map { "\($0.memberName)：\($0.stance)" },
+                    relatedTurnIDs: $0.relatedTurnIDs.map { "T\(DateFormatting.shortID($0))" }
                 )
             },
             result: snapshot.result.map {
@@ -186,6 +206,10 @@ enum DiscussionExporter {
                 lines.append("")
                 lines.append(item.detail)
                 lines.append("")
+                if !item.relatedTurnIDs.isEmpty {
+                    lines.append("- 关联发言：\(item.relatedTurnIDs.map { "T\(DateFormatting.shortID($0))" }.joined(separator: "、"))")
+                    lines.append("")
+                }
                 for position in item.positions {
                     lines.append("- \(position.memberName)：\(position.stance)")
                 }
@@ -193,14 +217,39 @@ enum DiscussionExporter {
             }
         }
 
-        lines += ["## 全部发言", ""]
-        for turn in snapshot.turns {
-            lines.append("### [T\(DateFormatting.shortID(turn.id))] \(turn.memberName) · R\(turn.roundIndex) · \(turn.kind.rawValue)")
+        let document = makeDocument(from: snapshot)
+        let nameByID = Dictionary(
+            uniqueKeysWithValues: snapshot.turns.map { ($0.memberID, $0.memberName) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let speechActs = SpeechActClassifier.classifyAll(turns: snapshot.turns, nameByID: nameByID)
+        lines += ["## 全部发言（调度标签 / 内容识别 / 质疑与回应对象）", ""]
+        for exportTurn in document.turns {
+            lines.append("### [T\(DateFormatting.shortID(exportTurn.id))] \(exportTurn.memberName) · R\(exportTurn.roundIndex) · 调度=\(exportTurn.kind) · 识别=\(exportTurn.detectedIntent)")
             lines.append("")
-            if turn.status == .failed {
-                lines.append("> 失败：\(RedactedLogger.redacted(turn.failure?.message ?? "未知错误"))")
+            var meta = "- 识别范围：\(exportTurn.targetScope)"
+            if !exportTurn.targetMemberNames.isEmpty {
+                meta += "；对象：\(exportTurn.targetMemberNames.joined(separator: "、"))"
+            }
+            if !exportTurn.addressedMemberNames.isEmpty {
+                meta += "；回应对象：\(exportTurn.addressedMemberNames.joined(separator: "、"))"
+            }
+            if !exportTurn.referencedTurnIDs.isEmpty {
+                meta += "；引用：\(exportTurn.referencedTurnIDs.joined(separator: "、"))"
+            }
+            if exportTurn.declaresConclusionUpdate {
+                meta += "；声明结论变化"
+            }
+            if let act = speechActs[exportTurn.id], !act.evidencePoints.isEmpty {
+                meta += "；可检验依据 \(act.evidencePoints.count) 条"
+            }
+            lines.append(meta)
+            lines.append("")
+            if exportTurn.status == "failed" {
+                let failure = snapshot.turns.first { $0.id == exportTurn.id }?.failure?.message ?? "未知错误"
+                lines.append("> 失败：\(RedactedLogger.redacted(failure))")
             } else {
-                lines.append(turn.content)
+                lines.append(exportTurn.content)
             }
             lines.append("")
         }
