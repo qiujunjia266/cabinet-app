@@ -60,8 +60,11 @@ enum MemberPromptBuilder {
         return baseProfile(for: member) + "\n\n" + discipline
     }
 
-    static func hostDirectionPrompt(members: [Member]) -> String {
+    static func hostDirectionPrompt(members: [Member], unresolvedChallenges: String = "") -> String {
         let whitelist = members.map { "- \($0.id.uuidString) : \($0.name)" }.joined(separator: "\n")
+        let unresolvedSection = unresolvedChallenges.isEmpty
+            ? ""
+            : "\n\n尚未回应的质疑清单（必须优先点名被质疑者以 response 模式正面回应，不得跳过）：\n\(unresolvedChallenges)\n"
         return """
         你是本场内阁讨论的主持人，负责识别真实分歧并安排下一轮点名。
         必须严格输出一个 JSON 对象，不要输出任何解释文字或 Markdown 围栏。
@@ -96,18 +99,23 @@ enum MemberPromptBuilder {
         - 优先输出最关键的 1~2 条分歧，字段必须齐全，JSON 必须完整闭合，不要输出围栏或说明文字。
         - relatedTurnIDs 若记不全可输出空数组 []，不要编造 UUID；positions 中的 memberID 必须原样复制白名单 UUID。
         - 不得点名主持人自己；不得自指（memberID == targetMemberID）。
+        - 若存在尚未回应的质疑，优先点名被质疑者以 response 模式正面回应，不要跳过；质疑未闭环前不得将 converged 设为 true。
         - 若观点已充分收敛，将 converged 设为 true，summons 返回空数组。
         - 若存在分歧，summons 应优先围绕 high 严重度分歧，最多 2 条。
+        \(unresolvedSection)
         """
     }
 
-    static func hostSummaryPrompt(question: String, failedSummary: String) -> String {
+    static func hostSummaryPrompt(question: String, failedSummary: String, unresolvedChallenges: String = "") -> String {
         let failureSection = failedSummary.isEmpty ? "" : "\n\n以下成员未能发言，不得替他们编造观点，仅可在风险项中说明代表性受限：\n\(failedSummary)\n"
+        let unresolvedSection = unresolvedChallenges.isEmpty
+            ? ""
+            : "\n\n以下质疑尚未得到被质疑者的正面回应，必须如实写入 keyDisagreements 或 risksAndOpenQuestions，不得假装已解决：\n\(unresolvedChallenges)\n"
         return """
         你是本场内阁讨论的主持人与汇总人。基于全部发言、分歧记录与原始问题，输出最终结构化结论。
         必须严格输出一个 JSON 对象，不要输出 Markdown 围栏或额外说明。
 
-        原始问题：\(question)\(failureSection)
+        原始问题：\(question)\(failureSection)\(unresolvedSection)
 
         严格按以下 5 项输出（不得新增第六项）：
         {
