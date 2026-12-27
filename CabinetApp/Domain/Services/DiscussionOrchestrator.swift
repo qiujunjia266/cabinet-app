@@ -671,6 +671,9 @@ actor DiscussionOrchestrator {
         let memberNames = Self.memberNameMap(for: participants)
         let resolvedBefore = Set(state.resolvedChallenges.map { $0.turnID })
         let turnsSnapshot = state.turns
+        // 子任务为 @Sendable 逃逸闭包，只能捕获不可变常量；直接捕获 var state 会在
+        // cooperative 线程池上触发 Swift 运行时独占性冲突（_swift_reportExclusivityConflict）。
+        let knownDisagreements = state.disagreements
         let summonOutcomes = await withTaskGroup(of: TurnOutcome.self) { group in
             for (summonIndex, summon) in summons.enumerated() {
                 let closes = closesBySummonIndex.indices.contains(summonIndex)
@@ -706,7 +709,7 @@ actor DiscussionOrchestrator {
                         // 强制质询补位不带 aboutDisagreementIndex，按指令中的「分歧标题」关联历史分歧，
                         // 保证 citedTurnIDs 与分歧主题释义真实进入质询/回应提示词。
                         relatedDisagreement = roundDisagreements.first { $0.title == title }
-                            ?? state.disagreements.first { $0.title == title }
+                            ?? knownDisagreements.first { $0.title == title }
                     } else {
                         relatedDisagreement = nil
                     }
