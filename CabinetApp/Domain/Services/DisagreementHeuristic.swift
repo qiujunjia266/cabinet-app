@@ -29,6 +29,10 @@ enum DisagreementHeuristic {
             "基础设施", "电力", "储能", "电网", "卖铲人", "算力垄断层", "算力硬件", "物理瓶颈", "实物资产",
             "应用层", "工作流嵌入", "身份层", "执行密集型", "增量现金流", "行业嵌入"
         ],
+        "connection-vs-implementation": [
+            "连接型", "实现型", "按结果交付", "获客资产", "流量套利", "分类框架", "可证伪",
+            "概念偷换", "弹性检验", "CPS", "内容注意力闭环", "内容闭环", "主赛道", "试验田"
+        ],
         "cost-threshold-vs-timing": [
             "1/10", "触发线", "成本轴", "年降", "建仓时点", "临界点等待"
         ],
@@ -120,7 +124,9 @@ enum DisagreementHeuristic {
             DisagreementPosition(memberID: left.id, memberName: left.name, stance: excerpt(leftClaim, limit: 90)),
             DisagreementPosition(memberID: right.id, memberName: right.name, stance: excerpt(rightClaim, limit: 90))
         ]
-        let summary = "\(left.shortName) 与 \(right.shortName) 关于「\(disagreementTitle(in: leftTurn.content) ?? "前提与适用边界")」的交锋"
+        let topic = disagreementTitle(in: leftTurn.content)
+            ?? String(leftClaim.prefix(28)).trimmingCharacters(in: .whitespacesAndNewlines)
+        let summary = "\(left.shortName) 与 \(right.shortName) 的立场分歧：\(topic.isEmpty ? "前提与适用边界" : topic)"
         let draft = DisagreementDraft(
             title: summary,
             detail: "\(left.shortName) 质询 \(right.shortName)：\(excerpt(leftClaim, limit: 100))；"
@@ -301,15 +307,21 @@ enum DisagreementHeuristic {
         ["银发经济", "老龄化", "适老化", "养老", "健康寿命"],
         ["硬科技", "半导体", "工业软件", "储能", "电网", "低空经济", "具身智能"],
         ["轻资产", "不追风口", "小仓位", "单点验证"],
-        ["政策确定性", "国家战略", "国家政策"]
+        ["政策确定性", "国家战略", "国家政策"],
+        // AI 个人公司 / 一人公司议题的主题簇：跨成员改写也能共享同一主题
+        ["AI杠杆", "杠杆", "单人产出", "边际成本", "个人核心技能", "放大单点能力", "指挥官", "万机执行", "放大"],
+        ["内容生产", "内容型", "卖注意力", "内容品牌", "注意力ROI", "流量分发", "内容代运营", "内容闭环", "短视频", "写作"],
+        ["轻资产服务", "微型SaaS", "专业服务", "订阅工具", "自动化小工具", "代运营", "咨询", "数字劳动", "数字化交付", "服务产品化"],
+        ["一人公司", "个体户", "单兵作战", "个人公司", "AI个人公司", "AI一人公司", "治理模式", "组织成本"]
     ]
 
+    /// 按「双方是否都命中同一主题簇」计数，支持不同措辞改写（如「AI杠杆」vs「放大单点能力」）
     static func topicOverlap(_ left: String, _ right: String) -> Int {
         var shared = 0
         for cluster in topicClusters {
-            let leftHits = cluster.filter { left.contains($0) }
-            let rightHits = cluster.filter { right.contains($0) }
-            shared += Set(leftHits).intersection(Set(rightHits)).count
+            if cluster.contains(where: { left.contains($0) }) && cluster.contains(where: { right.contains($0) }) {
+                shared += 1
+            }
         }
         return shared
     }

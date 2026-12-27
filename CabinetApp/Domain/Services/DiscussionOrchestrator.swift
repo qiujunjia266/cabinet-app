@@ -573,10 +573,20 @@ actor DiscussionOrchestrator {
             closureStats: ""
         )
         let compactExtra = "\n\n重要：上一次输出未能解析或不完整。请直接输出简短、完整、可解析的 JSON 对象，5 项字段全部给出，每项最多 2 条、每条不超过 60 字，不要 Markdown 围栏或额外说明。"
-        let attempts: [(budget: Int, systemPrompt: String, temperature: Double, maxTokens: Int)] = [
-            (summaryBudget, baseSystemPrompt, 0.2, 4096),
-            (min(summaryBudget, 3_000), baseSystemPrompt + compactExtra, 0.1, 2048),
-            (1_200, MemberPromptBuilder.minimalHostSummarySchemaPrompt(), 0.0, 1024)
+        let sectionPrompt = """
+        你是汇总人。服务商可能忽略 JSON 模式，请改用 Markdown 五段式输出，标题必须逐字使用：
+        ## 最终结论
+        ## 主要共识
+        ## 关键分歧
+        ## 推理依据
+        ## 风险与待确认事项
+        每段至少 1 条，内容来自实际发言，不得解释或输出其他标题。
+        """
+        let attempts: [(budget: Int, systemPrompt: String, temperature: Double, maxTokens: Int, expectsJSON: Bool)] = [
+            (summaryBudget, baseSystemPrompt, 0.2, 4096, true),
+            (min(summaryBudget, 3_000), baseSystemPrompt + compactExtra, 0.1, 2048, true),
+            (1_200, MemberPromptBuilder.minimalHostSummarySchemaPrompt(), 0.0, 2048, true),
+            (1_200, sectionPrompt, 0.0, 2048, false)
         ]
 
         var summaryResult: StructuredResult?
@@ -618,7 +628,7 @@ actor DiscussionOrchestrator {
                     userPrompt: summaryUserPrompt,
                     temperature: attempt.temperature,
                     maxTokens: attempt.maxTokens,
-                    expectsJSON: true
+                    expectsJSON: attempt.expectsJSON
                 )
                 lastRawText = text
                 let parsed = StructuredResultParser.parse(text)
@@ -626,7 +636,10 @@ actor DiscussionOrchestrator {
                     summaryResult = Self.normalizeUsableSummary(parsed)
                     break
                 }
-                diagnostics.append("第\(index + 1)次：输出未满足结构化口径（\(parsed.parseStrategy.rawValue)）")
+                let preview = text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(60)
+                    .replacingOccurrences(of: "\n", with: " ")
+                diagnostics.append("第\(index + 1)次：输出未满足结构化口径（\(parsed.parseStrategy.rawValue)）"
+                    + (preview.isEmpty ? "" : "，开头「\(preview)…」"))
             } catch {
                 // 单次尝试的超时/限流/网络错误绝不覆盖已取得的结果，直接进入下一级降级尝试
                 diagnostics.append("第\(index + 1)次：\(Self.diagnosticMessage(error))")

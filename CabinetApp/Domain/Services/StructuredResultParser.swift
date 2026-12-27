@@ -202,19 +202,22 @@ enum StructuredResultParser {
             ("主要共识", "consensus"),
             ("关键分歧", "keyDisagreements"),
             ("推理依据", "reasoningBasis"),
-            ("风险与待确认事项", "risksAndOpenQuestions")
+            ("风险与待确认事项", "risksAndOpenQuestions"), ("风险与待确认", "risksAndOpenQuestions")
         ]
         var buckets: [String: [String]] = [:]
         var current: String?
         for line in rawText.components(separatedBy: .newlines) {
             let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            let cleanedHeading = trimmed.replacingOccurrences(of: "^#+\\s*", with: "", options: .regularExpression)
+            // 兼容「1. 最终结论：」「**最终结论**：」「一、主要共识」「## 关键分歧」等常见排版
+            let cleanedHeading = trimmed
+                .replacingOccurrences(of: "^\\s*(?:#+|\\*\\*|\\d+[.、)]|[一二三四五][、.])\\s*", with: "", options: .regularExpression)
+                .replacingOccurrences(of: "\\*\\*$", with: "")
             var matched = false
             for (heading, key) in mapping where cleanedHeading.hasPrefix(heading) {
                 current = key
-                buckets[key] = []
+                buckets[key] = buckets[key] ?? []
                 let remainder = String(cleanedHeading.dropFirst(heading.count))
-                    .trimmingCharacters(in: CharacterSet(charactersIn: "：: "))
+                    .trimmingCharacters(in: CharacterSet(charactersIn: "：: **"))
                 if !remainder.isEmpty { buckets[key]?.append(remainder) }
                 matched = true
                 break
