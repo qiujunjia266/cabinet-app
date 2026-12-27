@@ -381,11 +381,14 @@ enum DisagreementHeuristic {
             let existingCombined = item.title + " " + item.detail
             let oldText = existingCombined
             let oldPair = Set(item.positions.map { $0.memberID })
-            // 同一规范主轴 + 同一对立成员对：不同轮次换措辞重复登记同一分歧
-            if !newPair.isEmpty && !oldPair.isEmpty,
-               (!newAxis.intersection(axisIDs(oldText)).isEmpty && !newPair.intersection(oldPair).isEmpty) {
+            // 同一规范主轴 + 同一对立成员对：不同轮次换措辞重复登记同一分歧；
+            // 或同时命中至少 2 条规范主轴（如「平台 vs 垂直」+「基础设施 vs 应用层」）说明是同一复合主轴改写。
+            let sharedAxis = newAxis.intersection(axisIDs(oldText))
+            if !sharedAxis.isEmpty && !newPair.isEmpty && !oldPair.isEmpty,
+               !newPair.intersection(oldPair).isEmpty {
                 return true
             }
+            if sharedAxis.count >= 2 { return true }
             let titleSimilarity = similarity(title, item.title)
             let detailSimilarity = similarity(combined, existingCombined)
             let existingConcepts = conceptSignature(existingCombined)

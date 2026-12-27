@@ -39,7 +39,7 @@ struct OpenAICompatibleClient: LLMClient, Sendable {
         }
         // 部分 OpenAI 兼容网关用 HTTP 200 返回业务错误（code/msg），choices 为空；
         // 必须还原为真实错误码，否则会被误报为「缺少 choices[0].message.content」。
-        if let code = envelope.code?.intValue, code != 0, code != 200 {
+        if let code = envelope.code, code != 0, code != 200 {
             let message = envelope.msg ?? envelope.message ?? "服务返回错误码 \(code)"
             throw NetworkError.serverError(status: code, message: RedactedLogger.redacted(message))
         }
@@ -97,7 +97,7 @@ struct OpenAICompatibleClient: LLMClient, Sendable {
         let choices: [Choice]?
         let usage: Usage?
         let error: APIError?
-        let code: NSNumber?
+        let code: Int?
         let msg: String?
         let message: String?
     }
