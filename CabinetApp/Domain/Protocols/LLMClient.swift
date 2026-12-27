@@ -30,8 +30,24 @@ struct LLMResponse: Sendable {
     let latency: TimeInterval
     /// 仅当正式 content 为空、回退读取 reasoning_content 时为 true；
     /// 调用方可据此触发加宽预算重试，避免把模型思考过程误当最终答案。
-    let reasoningFallback: Bool = false
-    let finishReason: String? = nil
+    let reasoningFallback: Bool
+    let finishReason: String?
+
+    init(
+        text: String,
+        promptTokens: Int?,
+        completionTokens: Int?,
+        latency: TimeInterval,
+        reasoningFallback: Bool = false,
+        finishReason: String? = nil
+    ) {
+        self.text = text
+        self.promptTokens = promptTokens
+        self.completionTokens = completionTokens
+        self.latency = latency
+        self.reasoningFallback = reasoningFallback
+        self.finishReason = finishReason
+    }
 }
 
 protocol LLMClient: Sendable {
