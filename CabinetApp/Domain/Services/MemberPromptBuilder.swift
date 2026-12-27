@@ -63,7 +63,11 @@ enum MemberPromptBuilder {
         return baseProfile(for: member) + "\n\n" + discipline
     }
 
-    static func hostDirectionPrompt(members: [Member], unresolvedChallenges: String = "") -> String {
+    static func hostDirectionPrompt(
+        members: [Member],
+        unresolvedChallenges: String = "",
+        allowHostSelfSummon: Bool = false
+    ) -> String {
         let whitelist = members.map { "- \($0.id.uuidString) : \($0.name)" }.joined(separator: "\n")
         let unresolvedSection = unresolvedChallenges.isEmpty
             ? ""
@@ -99,14 +103,14 @@ enum MemberPromptBuilder {
           "hostNote": "主持人阶段小结（可选）"
         }
         规则：
-        - 优先输出最关键的 1~2 条分歧，字段必须齐全，JSON 必须完整闭合，不要输出围栏或说明文字。
+        - 输出必须精简（不超过 600 字）、完整闭合，不要 Markdown 围栏或任何解释文字。
+        - 固定输出最多 1 条最关键的 high 分歧和 2 条点名（一条 challenge、一条 response），positions 只写 2 名对立成员，relatedTurnIDs 可直接输出 []。
+        - 字段可以省略但不得截断：memberID 与 targetMemberID 必须原样复制白名单 UUID；若记不清 UUID，可写成员姓名，系统会自动映射，但禁止编造新 ID。
         - 分歧去重：同一组对立立场（如「肥尾/弱复苏」「跳变/线性」）不得以不同措辞重复登记为多条分歧；只有出现新的争论维度才另行登记。
         - 质疑对象可指向一名、多名（双方/两派）或全体；positions 只列真实持有对立立场的成员，不得把单方初轮判断写成共识。
-        - relatedTurnIDs 若记不全可输出空数组 []，不要编造 UUID；positions 中的 memberID 必须原样复制白名单 UUID。
-        - 不得点名主持人自己；不得自指（memberID == targetMemberID）。
-        - 若存在尚未回应的质疑，优先点名被质疑者以 response 模式正面回应，不要跳过；质疑未闭环前不得将 converged 设为 true。
-        - 若观点已充分收敛，将 converged 设为 true，summons 返回空数组。
-        - 若存在分歧，summons 应优先围绕 high 严重度分歧，最多 2 条。
+        - \(allowHostSelfSummon ? "用户已允许主持人自点名；" : "不得点名主持人自己；")不得自指（memberID == targetMemberID）。
+        - 只要 disagreements 非空，summons 就不得为空，必须安排对立双方交叉质询；质疑未闭环前不得将 converged 设为 true。
+        - 若观点已充分收敛、且不存在尚未交叉质询的分歧，才将 converged 设为 true，summons 返回空数组。
         \(unresolvedSection)
         """
     }
@@ -132,7 +136,7 @@ enum MemberPromptBuilder {
 
         原始问题：\(question)\(failureSection)\(priorSection)\(statsSection)\(unresolvedSection)
 
-        严格按以下 5 项输出（不得新增第六项）：
+        严格按以下 5 项内容输出（不得新增其他内容项；confidence 为可选数值字段）：
         {
           "finalConclusion": "最终结论（一段话，明确立场与条件）",
           "consensus": ["主要共识1", "主要共识2"],
@@ -148,6 +152,7 @@ enum MemberPromptBuilder {
         - reasoningBasis 提取发言中真实出现的「可检验依据 / 判据 / 检验方法」，不得直接粘贴整段发言或按字数取最长发言。
         - risksAndOpenQuestions 必须纳入未闭环质疑、各成员自述的反面情形，以及明确声明「前提失效后结论变化」的条目；若汇总服务不可用，须如实说明本地汇总口径。
         - 增量更新纪律：必须逐项对照上一版给出「维持（附依据）/ 修正或翻转（附触发 [T短ID] 与成员）/ 新增 / 删除」；未闭环质疑按主题聚合最多 2 条并写明已闭环与未闭环总数；「结论不翻转」不算结论变化，不得据此复述首轮主轴。
+        - 分歧状态纪律：已通过质询与正面回应交叉核对的分歧，须如实写出双方立场、依据与收敛结果，不得再写作「未交叉质询」；确实未完成交叉质询的分歧才这样标注。
         """
     }
 
