@@ -1025,7 +1025,7 @@ actor DiscussionOrchestrator {
                 .filter { $0.requiredResponders.contains(member.id) && $0.challengerID != member.id }
                 .sorted { $0.roundIndex > $1.roundIndex }
                 .prefix(2)
-                .map { "- 正面回应 \($0.challengerName) 在 R\($0.roundIndex) 的质疑 [T\(DateFormatting.shortID($0.turnID))]：「\(cleanExcerpt($0.excerpt, limit: 100))」" }
+                .map { "- 正面回应 \($0.challengerName) 在 R\($0.roundIndex) 的质疑 [T\(DateFormatting.shortID($0.turnID))]：「\(Self.cleanExcerpt($0.excerpt, limit: 100))」" }
                 .joined(separator: "\n")
             let instruction = challengeLines.isEmpty
                 ? "补偿重试：针对原始问题与最近讨论，正面给出你的更新判断与可检验依据；本轮只回应，不提出新质疑。"
@@ -1033,7 +1033,7 @@ actor DiscussionOrchestrator {
             let recent = state.turns
                 .filter { $0.status == .succeeded && $0.startedAt <= failed.startedAt }
                 .suffix(3)
-                .map { "[\(DateFormatting.shortID($0.id))] \($0.memberName)(R\($0.roundIndex))：\(excerpt($0.content, limit: 160))" }
+                .map { "[\(DateFormatting.shortID($0.id))] \($0.memberName)(R\($0.roundIndex))：\(Self.excerpt($0.content, limit: 160))" }
                 .joined(separator: "\n")
             let targetQuote = Self.targetExcerpt(for: failed.targetMemberID, in: state.turns)
             let userPrompt = """
@@ -1930,8 +1930,17 @@ actor DiscussionOrchestrator {
                 operation: { [clientFactory, provider, request, counter, vault, baseTimeout] attemptIndex in
                     counter.increment()
                     let timeoutFactors: [Double] = [1.0, 1.5, 2.2]
-                    var attemptRequest = request
-                    attemptRequest.timeout = baseTimeout * timeoutFactors[min(attemptIndex, timeoutFactors.count - 1)]
+                    let attemptRequest = LLMRequest(
+                        systemPrompt: request.systemPrompt,
+                        messages: request.messages,
+                        model: request.model,
+                        temperature: request.temperature,
+                        topP: request.topP,
+                        maxTokens: request.maxTokens,
+                        timeout: baseTimeout * timeoutFactors[min(attemptIndex, timeoutFactors.count - 1)],
+                        expectsJSON: request.expectsJSON,
+                        providerID: request.providerID
+                    )
                     let client: any LLMClient
                     do {
                         client = try clientFactory.makeClient(for: provider)
@@ -2040,8 +2049,17 @@ actor DiscussionOrchestrator {
                 retryBaseDelay: config.retryBaseDelay,
                 operation: { [clientFactory, provider, request, vault, baseTimeout] attemptIndex in
                     let timeoutFactors: [Double] = [1.0, 1.5, 2.2]
-                    var attemptRequest = request
-                    attemptRequest.timeout = baseTimeout * timeoutFactors[min(attemptIndex, timeoutFactors.count - 1)]
+                    let attemptRequest = LLMRequest(
+                        systemPrompt: request.systemPrompt,
+                        messages: request.messages,
+                        model: request.model,
+                        temperature: request.temperature,
+                        topP: request.topP,
+                        maxTokens: request.maxTokens,
+                        timeout: baseTimeout * timeoutFactors[min(attemptIndex, timeoutFactors.count - 1)],
+                        expectsJSON: request.expectsJSON,
+                        providerID: request.providerID
+                    )
                     let client: any LLMClient
                     do {
                         client = try clientFactory.makeClient(for: provider)
