@@ -110,9 +110,9 @@ enum Theme {
     })
 
     // MARK: 字体层级（全部使用语义字体，自动响应 Dynamic Type）
-    static let display = Font.system(.largeTitle, design: .rounded, weight: .bold)
-    static let title = Font.system(.title2, design: .rounded, weight: .semibold)
-    static let sectionTitle = Font.system(.headline, design: .rounded, weight: .semibold)
+    static let display = Font.system(.largeTitle, weight: .bold, design: .rounded)
+    static let title = Font.system(.title2, weight: .semibold, design: .rounded)
+    static let sectionTitle = Font.system(.headline, weight: .semibold, design: .rounded)
     static let body = Font.system(.body)
     static let subheadline = Font.system(.subheadline, weight: .medium)
     static let caption = Font.footnote
@@ -234,6 +234,13 @@ struct SectionHeader: View {
     var systemImage: String? = nil
     var tint: Color = Theme.brand
 
+    init(_ title: String, subtitle: String? = nil, systemImage: String? = nil, tint: Color = Theme.brand) {
+        self.title = title
+        self.subtitle = subtitle
+        self.systemImage = systemImage
+        self.tint = tint
+    }
+
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: Theme.spacingTight) {
             if let systemImage {
@@ -336,7 +343,7 @@ struct MemberAvatar: View {
 
     private var tint: Color {
         let hash = name.unicodeScalars.reduce(0) { $0 + Int($1.value) }
-        return Theme.avatarPalette[hash.magnitude % Theme.avatarPalette.count]
+        return Theme.avatarPalette[Int(hash.magnitude % UInt(Theme.avatarPalette.count))]
     }
 
     var body: some View {
