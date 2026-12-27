@@ -110,9 +110,9 @@ enum Theme {
     })
 
     // MARK: 字体层级（全部使用语义字体，自动响应 Dynamic Type）
-    static let display = Font.system(.largeTitle, weight: .bold, design: .rounded)
-    static let title = Font.system(.title2, weight: .semibold, design: .rounded)
-    static let sectionTitle = Font.system(.headline, weight: .semibold, design: .rounded)
+    static let display = Font.largeTitle.weight(.bold)
+    static let title = Font.title2.weight(.semibold)
+    static let sectionTitle = Font.headline.weight(.semibold)
     static let body = Font.system(.body)
     static let subheadline = Font.system(.subheadline, weight: .medium)
     static let caption = Font.footnote
@@ -351,7 +351,7 @@ struct MemberAvatar: View {
             Circle()
                 .fill(tint.opacity(0.14))
             Text(initial)
-                .font(.system(size: size * 0.42, design: .rounded, weight: .semibold))
+                .font(.system(size: size * 0.42, weight: .semibold, design: .rounded))
                 .foregroundStyle(tint)
             if isHost {
                 Circle()
