@@ -55,51 +55,152 @@ enum StructuredResultParser {
         )
     }
 
-    /// 主持人输出预检：过滤思维链/提示词复述/格式自语，绝不把它们当成结构化结论落地。
+    /// 统一元标记库（大小写不敏感）：parse / isCredibleSummary / sectionFallback / reparseForDisplay
+    /// 共用这唯一一份列表，杜绝两份标记表漂移。
+    nonisolated static let metaMarkers: [String] = [
+        "Wait —", "Wait,", "per user request", "The user's message contains",
+        "The user's final instruction", "The system prompt says", "So my output should be",
+        "One paragraph:", "One paragraph (", "Since this is the first summary",
+        "Since this is first summary", "Since it's the first summary", "there's a conflict",
+        "I can frame it", "I'll note that", "I'll note the baseline", "I'll note ",
+        "I should state", "I should reflect", "each section must have at least",
+        "Each section at least 1 item", "content must come from actual statements",
+        "no fabrication", "The final conclusion should merge",
+        "merge maintenance/revision/flip", "Key points to include:", "The instruction says:",
+        "Let me structure:", "Let me think", "unclosed questions aggregated into",
+        "The stats say", "this is a remaining disagreement", "partially converged on",
+        "mostly closed but", "'s remaining:", "Remaining open:",
+        "The discussion has converged on:", "请严格按系统提示中的",
+        "请严格按以下五个标题输出", "不要输出其他标题、推理过程或对本指令的复述",
+        "输出一个完整闭合的对象", "no other titles", "as an AI language model",
+        "Original question:", "Previous version conclusion:", "Closed-loop statistics:",
+        "Full statements (excerpts):", "解析策略", "sectionFallback", "plainTextFallback"
+    ]
+
+    /// 仅作为行尾英文自语裁剪规则的标记：它们在 metaMarkers 中登记，但由 stripEnglishScaffold
+    /// 裁掉尾注后保留中文实质（L29/L32），绝不可作为「整行剔除」条件。
+    nonisolated private static let englishTailScaffoldMarkers: Set<String> = [
+        "partially converged on", "mostly closed but"
+    ]
+
+    /// 行首锚定的元指令前缀（如 "- Also: ..."），避免误伤正文中的普通英文词。
+    nonisolated private static let metaLinePrefixPattern =
+        #"^[-*•>]?\s*(?:Also|However|Therefore|In addition|Note that|Finally|Summary)\s*:"#
+
+    nonisolated static func isMetaLine(_ line: String) -> Bool {
+        metaMarkers.contains { marker in
+            !englishTailScaffoldMarkers.contains(marker)
+                && line.localizedCaseInsensitiveContains(marker)
+        }
+    }
+
+    nonisolated static func isMetaLinePrefix(_ line: String) -> Bool {
+        line.range(of: metaLinePrefixPattern, options: .regularExpression) != nil
+    }
+
+    nonisolated static func isMetaReasoning(_ text: String) -> Bool {
+        if metaMarkers.contains(where: { text.localizedCaseInsensitiveContains($0) }) { return true }
+        return text.components(separatedBy: .newlines).contains { isMetaLinePrefix($0) }
+    }
+
+    /// 纯英文自语行：字母 ≥24 且汉字 ≤3 且 汉字*3 < 字母数；
+    /// 中文实质 + 英文尾注的行（如 cjk17/eng67）不会被误判。
+    nonisolated static func isEnglishOnlyReasoningLine(_ line: String) -> Bool {
+        let cjk = countCJK(line)
+        let letters = countASCIILetters(line)
+        return letters >= 24 && cjk <= 3 && cjk * 3 < letters
+    }
+
+    /// 剥行首英文脚手架前缀（One paragraph: / 塔勒布's remaining: 等）、裁行尾英文自语尾巴
+    /// （" - partially converged on..."、" - mostly closed but..."），保留中文实质；
+    /// 清洗后仍命中统一元标记或行首锚定前缀的行整行丢弃（返回空串）。
+    nonisolated static func stripEnglishScaffold(_ line: String) -> String {
+        guard !isMetaLinePrefix(line) else { return "" }
+        var cleaned = line
+        cleaned = cleaned.replacingOccurrences(
+            of: #"^[-*•>]?\s*(?:In\s+one|One)\s+paragraph\s*:\s*"#,
+            with: "", options: .regularExpression
+        )
+        // "塔勒布's remaining: ..." → "塔勒布：..."，保留发言人归属与中文实质
+        cleaned = cleaned.replacingOccurrences(
+            of: #"^([-*•>]?\s*)([一-鿿A-Za-z]{1,12})'s\s+remaining\s*:\s*"#,
+            with: "$1$2：", options: .regularExpression
+        )
+        // 裁行尾英文自语尾巴（L29 / L32），保留中文分歧名
+        cleaned = cleaned.replacingOccurrences(
+            of: #"\s+-\s+(?:partially converged on|mostly closed but).*$"#,
+            with: "", options: .regularExpression
+        )
+        cleaned = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty, !isMetaLine(cleaned), !isMetaLinePrefix(cleaned),
+              !isEnglishOnlyReasoningLine(cleaned) else { return "" }
+        return cleaned
+    }
+
+    nonisolated private static func countCJK(_ text: String) -> Int {
+        text.unicodeScalars.filter { $0.value >= 0x4E00 && $0.value <= 0x9FFF }.count
+    }
+
+    nonisolated private static func countASCIILetters(_ text: String) -> Int {
+        text.unicodeScalars.filter {
+            ($0.value >= 0x41 && $0.value <= 0x5A) || ($0.value >= 0x61 && $0.value <= 0x7A)
+        }.count
+    }
+
+    /// 主持人输出预检：逐字段 + 逐行语言闸门，严禁用五栏合并统计稀释思维链与英文自语。
     nonisolated static func isCredibleSummary(_ result: StructuredResult) -> Bool {
-        let all = ([result.finalConclusion]
-            + result.consensus + result.keyDisagreements
-            + result.reasoningBasis + result.risksAndOpenQuestions).joined(separator: "\n")
-        guard !isMetaReasoning(all) else { return false }
-        // 中文讨论的结论不得通篇英文或空泛到没有实质内容
-        let cjk = all.unicodeScalars.filter { ($0.value >= 0x4E00 && $0.value <= 0x9FFF) }.count
-        let letters = all.unicodeScalars.filter { ($0.value >= 0x41 && $0.value <= 0x5A) || ($0.value >= 0x61 && $0.value <= 0x7A) }.count
-        if letters > 80 && cjk < max(20, letters / 3) { return false }
-        guard result.finalConclusion.count >= 12 else { return false }
-        return true
-    }
-
-    nonisolated private static func isMetaReasoning(_ text: String) -> Bool {
-        let markers = [
-            "Wait —", "Wait —", "Wait,", "per user request", "The user's message contains",
-            "The user's final instruction", "The system prompt says", "So my output should be",
-            "One paragraph (", "Since this is the first summary", "there's a conflict",
-            "I can frame it", "I'll note that", "each section must have at least",
-            "请严格按系统提示中的", "输出一个完整闭合的对象", "no other titles",
-            "as an AI language model", "Let me think"
+        let fields: [(String, [String])] = [
+            ("finalConclusion", [result.finalConclusion]),
+            ("consensus", result.consensus),
+            ("keyDisagreements", result.keyDisagreements),
+            ("reasoningBasis", result.reasoningBasis),
+            ("risksAndOpenQuestions", result.risksAndOpenQuestions)
         ]
-        return markers.contains { text.localizedCaseInsensitiveContains($0) }
+        var hasSubstantiveLine = false
+        for (name, items) in fields {
+            let joined = items.joined(separator: "\n")
+            guard !isMetaReasoning(joined) else { return false }
+            let cjk = countCJK(joined)
+            let letters = countASCIILetters(joined)
+            let minCJK = name == "finalConclusion" ? 40 : 20
+            guard cjk >= minCJK else { return false }
+            let ratio = Double(cjk) / Double(max(1, letters))
+            let share = Double(cjk) / Double(max(1, cjk + letters))
+            guard ratio >= 1.0, share >= 0.60 else { return false }
+            for rawLine in joined.components(separatedBy: .newlines) {
+                let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !line.isEmpty else { continue }
+                let lineCJK = countCJK(line)
+                let lineLetters = countASCIILetters(line)
+                // 逐行 cjk>=8 且 cjk>=eng，保留 CAC:LTV≥1:3 / CAC×2 / 微SaaS / ARR / James Clear 等术语
+                guard lineCJK >= 8,
+                      Double(lineCJK) / Double(max(1, lineLetters)) >= 1.0,
+                      !(lineCJK <= 5 && lineLetters >= 40),
+                      !isMetaLine(line),
+                      !isMetaLinePrefix(line),
+                      !isEnglishOnlyReasoningLine(line) else { return false }
+                hasSubstantiveLine = true
+            }
+        }
+        return hasSubstantiveLine
     }
 
-    /// UI「本地重新解析原文」入口：先剔除思维链/提示词复述行，再做一次更激进的字段抢救，
-    /// 避免与首次 parse 完全相同造成按钮空操作。
+    /// UI「本地重新解析原文」入口：先按统一元标记与英文脚手架清洗思维链行，
+    /// 再做一次更激进的字段抢救；sectionFallback 不得早退，必须走清洗重试。
     static func reparseForDisplay(_ rawText: String) -> StructuredResult {
         let first = parse(rawText)
         if isCredibleSummary(first),
-           first.parseStrategy != .plainTextFallback {
+           first.parseStrategy != .plainTextFallback,
+           first.parseStrategy != .sectionFallback {
             return first
         }
-        let metaLineMarkers = [
-            "per user request", "The user's message contains", "The user's final instruction",
-            "The system prompt says", "So my output should be", "Wait —", "Wait,",
-            "One paragraph (", "Since this is the first summary", "I can frame it",
-            "I'll note that", "Each section must have at least", "请严格按系统提示中的",
-            "输出一个完整闭合的对象", "no other titles", "Original question:",
-            "Previous version conclusion:", "Closed-loop statistics:", "Full statements (excerpts):"
-        ]
         let cleaned = rawText.components(separatedBy: .newlines)
-            .filter { line in
-                !metaLineMarkers.contains { line.localizedCaseInsensitiveContains($0) }
+            .compactMap { line -> String? in
+                guard !isMetaLinePrefix(line), !isEnglishOnlyReasoningLine(line) else { return nil }
+                let stripped = stripEnglishScaffold(line)
+                guard !stripped.isEmpty, !isMetaLine(stripped), !isMetaLinePrefix(stripped),
+                      !isEnglishOnlyReasoningLine(stripped) else { return nil }
+                return stripped
             }
             .joined(separator: "\n")
         let retry = parse(cleaned)
@@ -288,6 +389,21 @@ enum StructuredResultParser {
             }
     }
 
+    /// 结论括号 / 引号不成对，或末尾无终止标点，视为被 maxTokens 截断的不可信残片。
+    nonisolated private static func isTruncatedConclusion(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+        let pairs: [(Character, Character)] = [("（", "）"), ("(", ")"), ("“", "”"), ("\"", "\"")]
+        for (open, close) in pairs {
+            let opens = trimmed.filter { $0 == open }.count
+            let closes = trimmed.filter { $0 == close }.count
+            if opens != closes || (open == close && opens % 2 != 0) { return true }
+        }
+        let terminators: Set<Character> = ["。", "！", "？", "；", ".", "!", "?", "」"]
+        guard let last = trimmed.last else { return true }
+        return !terminators.contains(last)
+    }
+
     private static func sectionFallback(_ rawText: String) -> StructuredResult? {
         let mapping: [(String, String)] = [
             ("最终结论", "finalConclusion"),
@@ -300,27 +416,46 @@ enum StructuredResultParser {
         var current: String?
         for line in rawText.components(separatedBy: .newlines) {
             let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            let isMarkdownHeading = trimmed.range(of: #"^#{1,6}\s+"#, options: .regularExpression) != nil
             // 兼容「1. 最终结论：」「**最终结论**：」「一、主要共识」「## 关键分歧」等常见排版
             let cleanedHeading = trimmed
-                .replacingOccurrences(of: "^\\s*(?:#+|\\*\\*|\\d+[.、)]|[一二三四五][、.])\\s*", with: "", options: .regularExpression)
-                .replacingOccurrences(of: "\\*\\*$", with: "")
+                .replacingOccurrences(
+                    of: #"^\s*(?:#+|\*\*|\d+[.、)]|[一二三四五][、.])\s*"#,
+                    with: "", options: .regularExpression
+                )
+                .replacingOccurrences(of: #"\*\*$"#, with: "")
             var matched = false
-            for (heading, key) in mapping where cleanedHeading.hasPrefix(heading) {
-                current = key
-                buckets[key] = buckets[key] ?? []
-                let remainder = String(cleanedHeading.dropFirst(heading.count))
-                    .trimmingCharacters(in: CharacterSet(charactersIn: "：: **"))
-                if !remainder.isEmpty { buckets[key]?.append(remainder) }
-                matched = true
-                break
+            if isMarkdownHeading || cleanedHeading != trimmed {
+                for (heading, key) in mapping where cleanedHeading.hasPrefix(heading) {
+                    let remainder = String(cleanedHeading.dropFirst(heading.count))
+                        .trimmingCharacters(in: CharacterSet(charactersIn: "：: **"))
+                    // 正文中的加粗标签（如「**推理依据：** 已跑通的路径……」）不得当作标题重置分桶
+                    if !isMarkdownHeading && !remainder.isEmpty { break }
+                    current = key
+                    buckets[key] = buckets[key] ?? []
+                    if !remainder.isEmpty { buckets[key]?.append(remainder) }
+                    matched = true
+                    break
+                }
             }
             if matched { continue }
+            // 未映射的 ##/### 标题必须重置 current = nil，防止后续正文外溢到上一节
+            if isMarkdownHeading { current = nil; continue }
             guard let current, !trimmed.isEmpty else { continue }
-            let cleaned = trimmed.replacingOccurrences(of: "^\\s*[-*•]\\s*", with: "", options: .regularExpression)
-            buckets[current]?.append(cleaned)
+            guard !isMetaLinePrefix(trimmed), !isEnglishOnlyReasoningLine(trimmed) else { continue }
+            // 先剥英文脚手架前缀 / 裁行尾英文自语，再按统一元标记复检；
+            // L53/L54 一类含中文引号复述的英文指令复述整行丢弃，L29/L32/L33 保留中文实质。
+            let cleaned = stripEnglishScaffold(trimmed)
+            guard !cleaned.isEmpty, !isMetaLine(cleaned), !isMetaLinePrefix(cleaned),
+                  !isEnglishOnlyReasoningLine(cleaned) else { continue }
+            let bulletless = cleaned.replacingOccurrences(
+                of: #"^\s*[-*•]\s*"#, with: "", options: .regularExpression
+            )
+            buckets[current]?.append(bulletless)
         }
         let conclusion = (buckets["finalConclusion"] ?? []).joined(separator: "\n")
         guard !conclusion.isEmpty || buckets.values.contains(where: { !$0.isEmpty }) else { return nil }
+        guard !isTruncatedConclusion(conclusion) else { return nil }
         return StructuredResult(
             finalConclusion: conclusion.isEmpty ? "（请查看分项内容或原始输出）" : conclusion,
             consensus: buckets["consensus"] ?? [],

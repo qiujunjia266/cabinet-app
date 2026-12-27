@@ -574,19 +574,19 @@ actor DiscussionOrchestrator {
         )
         let compactExtra = "\n\n重要：上一次输出未能解析或不完整。请直接输出简短、完整、可解析的 JSON 对象，5 项字段全部给出，每项最多 2 条、每条不超过 60 字，不要 Markdown 围栏或额外说明。"
         let sectionPrompt = """
-        你是汇总人。请只按以下五个标题逐段输出结论，不要输出任何其他文字、推理、说明或对本指令的复述：
+        你是汇总人。按下面五个标题，依次写出本场讨论的结论，直接从「## 最终结论」开始：
         ## 最终结论
         ## 主要共识
         ## 关键分歧
         ## 推理依据
         ## 风险与待确认事项
-        每段至少 1 条，内容必须来自实际发言，不得编造。
+        每节 1–2 条，每条一句话，只写讨论中出现的判断与依据。
         """
         let attempts: [(budget: Int, systemPrompt: String, temperature: Double, maxTokens: Int, expectsJSON: Bool)] = [
             (summaryBudget, baseSystemPrompt, 0.2, 4096, true),
             (min(summaryBudget, 3_000), baseSystemPrompt + compactExtra, 0.1, 2048, true),
             (1_200, MemberPromptBuilder.minimalHostSummarySchemaPrompt(), 0.0, 2048, true),
-            (1_200, sectionPrompt, 0.0, 2048, false)
+            (1_200, sectionPrompt, 0.0, 1024, false)
         ]
 
         var summaryResult: StructuredResult?
@@ -647,6 +647,10 @@ actor DiscussionOrchestrator {
             }
         }
 
+        // 降级诊断始终可见：即使第 4 次 .sectionFallback 被采信，前 3 次失败原因也不被静默丢弃
+        if !diagnostics.isEmpty {
+            box.yield(.hostDirective("主持人汇总诊断：\(diagnostics.joined(separator: "；"))"))
+        }
         let finalResult = summaryResult ?? {
             if !diagnostics.isEmpty {
                 box.yield(.hostDirective("主持人汇总未能返回可用 JSON（\(diagnostics.joined(separator: "；"))），已启用本地确定性汇总。"))
@@ -2685,6 +2689,21 @@ actor DiscussionOrchestrator {
         compact: Bool,
         markdownSections: Bool = false
     ) -> String {
+        // 第 4 次 Markdown 降级：正向极简提示词，只给原始问题、最近发言节选与五个标题，
+        // 不传 closureStats / priorConclusion / unresolvedBlock / 增量合并 / 质疑聚合等诱发思维链的元指令。
+        if markdownSections {
+            return """
+            原始问题：\(question)
+            最近发言节选：
+            \(entryBoundedPrefix(transcript, maxChars: 1200))
+            ## 最终结论
+            ## 主要共识
+            ## 关键分歧
+            ## 推理依据
+            ## 风险与待确认事项
+            每节 1–2 条，每条一句话，直接开始
+            """
+        }
         let disagreementBlock = compact ? entryBoundedPrefix(disagreementsText, maxChars: 1000) : disagreementsText
         let unresolvedBlock = compact ? entryBoundedPrefix(unresolvedText, maxChars: 1000) : unresolvedText
         let priorBlock = priorConclusion.isEmpty
@@ -2711,9 +2730,7 @@ actor DiscussionOrchestrator {
         把相对上一版的维持 / 修正或翻转（附触发 [T短ID] 与成员）/ 新增 / 删除合并写进最终结论一段话；
         不新增字段、不输出对照表；未闭环质疑按主题聚合成最多 2 条并写明已闭环与未闭环数量；
         『结论不翻转』及条件性证伪线不计入实质结论变化。
-        \(markdownSections
-            ? "请严格按以下五个标题输出 Markdown 五段式：## 最终结论 / ## 主要共识 / ## 关键分歧 / ## 推理依据 / ## 风险与待确认事项。每段至少 1 条，不要输出其他标题、推理过程或对本指令的复述。"
-            : "请严格按系统提示中的 5 项 JSON Schema 输出一个完整闭合的对象，不要解释文字。")
+        请严格按系统提示中的 5 项 JSON Schema 输出一个完整闭合的对象，不要解释文字。
         """
     }
 
