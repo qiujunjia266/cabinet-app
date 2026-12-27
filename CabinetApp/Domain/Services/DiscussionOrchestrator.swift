@@ -439,6 +439,39 @@ actor DiscussionOrchestrator {
             state = result.state
         }
 
+        // MARK: 阶段 B4：瞬时失败补偿（超时/网络/限流/5xx 原地重试，最多 3 条）
+        state = await retryTransientFailures(
+            sessionID: sessionID,
+            question: question,
+            participants: participants,
+            providers: providers,
+            config: config,
+            state: state,
+            memberNames: memberNames,
+            box: box
+        )
+
+        // MARK: 阶段 B5：末轮质疑收尾——最后几轮新发起的质疑也必须获得正面回应轮
+        state = await runClosureRounds(
+            sessionID: sessionID,
+            baseQuestion: question,
+            host: host,
+            participants: participants,
+            providers: providers,
+            config: config,
+            state: state,
+            startRound: (state.turns.map { $0.roundIndex }.max() ?? max(startRound, config.rounds)) + 1,
+            memberNames: memberNames,
+            maxRounds: 2,
+            forcedAttemptsLimit: 3,
+            capOverride: min(participants.count, 8),
+            scopeShortIDs: nil,
+            scopeTargetIDs: nil,
+            announcePrefix: "末轮质疑收尾",
+            phase: .inquiry,
+            box: box
+        )
+
         // MARK: 阶段 C：结构化汇总（多轮降级 + 本地确定性兜底）
         _ = try await generateAndPersistSummary(
             sessionID: sessionID,
@@ -481,9 +514,9 @@ actor DiscussionOrchestrator {
             state.summonCount[turn.memberID, default: 0] += 1
             state.lastRole[turn.memberID] = turn.kind == .challenge ? .challenge : .response
         }
-        for turn in snapshot.turns where turn.status == .failed {
-            state.failedMemberIDs.insert(turn.memberID)
-        }
+        // 只按「该成员最新一条发言」判断是否仍处于失败状态：
+        // 曾超时但后续轮次已成功发言的成员，不应继续被当作阻断者。
+        state.failedMemberIDs = Set(Self.latestFailedTurnByMember(in: snapshot.turns).keys)
         updateBlockedReasons(&state, turns: snapshot.turns, memberNames: memberNames)
         return state
     }
@@ -957,6 +990,111 @@ actor DiscussionOrchestrator {
         return BatchResult(state: state, outcomes: summonOutcomes)
     }
 
+    /// 仅超时/网络/限流/5xx 属于可补偿的瞬时失败；鉴权失败、缺 Key 等不重试。
+    nonisolated private static func isTransientFailure(_ turn: Turn) -> Bool {
+        guard turn.status == .failed, let code = turn.failure?.code else { return false }
+        return ["timeout", "networkUnavailable", "rateLimited", "serverError"].contains(code)
+    }
+
+    /// 瞬时失败补偿：对仍处于失败状态（后续未再成功发言）且错误可重试的发言，
+    /// 以更长超时与精简上下文原地重试（最多 3 条），避免一次超时让被质询者永久缺位。
+    private func retryTransientFailures(
+        sessionID: UUID,
+        question: String,
+        participants: [Member],
+        providers: [ProviderConfig],
+        config: DiscussionConfig,
+        state initialState: OrchestrationState,
+        memberNames: [UUID: String],
+        box: StreamBox
+    ) async -> OrchestrationState {
+        var state = initialState
+        let failedByMember = Self.latestFailedTurnByMember(in: state.turns)
+        let candidates = state.turns
+            .filter { turn in
+                failedByMember[turn.memberID]?.id == turn.id && Self.isTransientFailure(turn)
+            }
+            .sorted { $0.startedAt > $1.startedAt }
+            .prefix(3)
+        guard !candidates.isEmpty else { return state }
+        box.yield(.hostDirective("检测到 \(candidates.count) 条因超时/网络波动导致的发言失败，正在以放宽超时与精简上下文原地补偿重试。"))
+
+        for failed in candidates {
+            guard let member = participants.first(where: { $0.id == failed.memberID }) else { continue }
+            let challengeLines = state.pendingChallenges
+                .filter { $0.requiredResponders.contains(member.id) && $0.challengerID != member.id }
+                .sorted { $0.roundIndex > $1.roundIndex }
+                .prefix(2)
+                .map { "- 正面回应 \($0.challengerName) 在 R\($0.roundIndex) 的质疑 [T\(DateFormatting.shortID($0.turnID))]：「\(cleanExcerpt($0.excerpt, limit: 100))」" }
+                .joined(separator: "\n")
+            let instruction = challengeLines.isEmpty
+                ? "补偿重试：针对原始问题与最近讨论，正面给出你的更新判断与可检验依据；本轮只回应，不提出新质疑。"
+                : "补偿重试：请逐条正面回应以下质疑，不得回避或转移话题；本轮只回应，不提出新质疑：\n\(challengeLines)"
+            let recent = state.turns
+                .filter { $0.status == .succeeded && $0.startedAt <= failed.startedAt }
+                .suffix(3)
+                .map { "[\(DateFormatting.shortID($0.id))] \($0.memberName)(R\($0.roundIndex))：\(excerpt($0.content, limit: 160))" }
+                .joined(separator: "\n")
+            let targetQuote = Self.targetExcerpt(for: failed.targetMemberID, in: state.turns)
+            let userPrompt = """
+            原始问题：\(question)
+
+            目标成员原话引用：
+            \(targetQuote)
+
+            最近讨论要点（供承接上下文，不要逐条复述）：
+            \(recent.isEmpty ? "（无）" : recent)
+
+            主持人指令：\(instruction)
+            请正面回应，并给出可检验的推理依据；开头写明「正面回应 [T短ID]」或「承认 / 澄清 / 修正」。
+            """
+            let provider = Self.resolveProvider(for: member, providers: providers)
+            let outcome = await performTurn(
+                sessionID: sessionID,
+                member: member,
+                provider: provider,
+                question: question,
+                systemPrompt: MemberPromptBuilder.summonPrompt(
+                    for: member,
+                    mode: failed.kind == .challenge ? .challenge : .response,
+                    instruction: instruction
+                ),
+                userPrompt: userPrompt,
+                phase: failed.phase,
+                roundIndex: failed.roundIndex,
+                kind: failed.kind,
+                targetMemberID: failed.targetMemberID,
+                citedTurnIDs: failed.citedTurnIDs,
+                config: config,
+                retryOf: failed,
+                timeoutMultiplier: 2.0,
+                box: box
+            )
+            guard outcome.turn.status == .succeeded,
+                  let index = state.turns.firstIndex(where: { $0.id == failed.id }) else { continue }
+            state.turns[index] = outcome.turn
+            state.failedMemberIDs.remove(member.id)
+            let act = SpeechActClassifier.classify(turn: outcome.turn, members: participants, allTurns: state.turns)
+            state.speechActs[outcome.turn.id] = act
+            state.summonCount[member.id, default: 0] += 1
+            state.lastRole[member.id] = outcome.turn.kind == .challenge ? .challenge : .response
+            Self.reconcilePendingChallenges(
+                &state.pendingChallenges,
+                resolved: &state.resolvedChallenges,
+                with: TurnOutcome(turn: outcome.turn),
+                speechAct: act,
+                memberNames: memberNames,
+                memberIDs: participants.map { $0.id }
+            )
+            Self.updateBlockedReasons(&state, turns: state.turns, memberNames: memberNames)
+        }
+        var usage = UsageTotals()
+        for turn in state.turns { accumulate(usage: &usage, turn: turn) }
+        state.usage = usage
+        try? await writer.updateUsage(state.usage, for: sessionID)
+        return state
+    }
+
     // MARK: - Continuation Orchestration
 
     private func executeContinuation(
@@ -1103,6 +1241,16 @@ actor DiscussionOrchestrator {
                 announcePrefix: "收尾",
                 box: box
             )
+            state = await retryTransientFailures(
+                sessionID: sessionID,
+                question: baseQuestion,
+                participants: participants,
+                providers: providers,
+                config: config,
+                state: state,
+                memberNames: memberNames,
+                box: box
+            )
         } else {
             let firstBatch = await runSummonBatch(
                 sessionID: sessionID,
@@ -1120,6 +1268,16 @@ actor DiscussionOrchestrator {
             )
             state = firstBatch.state
             Self.updateBlockedReasons(&state, turns: state.turns, memberNames: memberNames)
+            state = await retryTransientFailures(
+                sessionID: sessionID,
+                question: baseQuestion,
+                participants: participants,
+                providers: providers,
+                config: config,
+                state: state,
+                memberNames: memberNames,
+                box: box
+            )
         }
 
         // 二次辩论：每位被质询者必须在下一轮正面回应，形成「质询 → 回应」闭环
@@ -1237,6 +1395,37 @@ actor DiscussionOrchestrator {
             }
         }
 
+        // 追问 / 二次辩论的末轮同样可能出现新质疑：汇总前追加只回应、不新增质疑的收尾轮，
+        // 保证最后一条质疑也有机会获得正面回应。
+        state = await runClosureRounds(
+            sessionID: sessionID,
+            baseQuestion: baseQuestion,
+            host: host,
+            participants: participants,
+            providers: providers,
+            config: config,
+            state: state,
+            startRound: (state.turns.map { $0.roundIndex }.max() ?? startRound) + 1,
+            memberNames: memberNames,
+            maxRounds: 2,
+            forcedAttemptsLimit: 3,
+            capOverride: min(participants.count, 8),
+            scopeShortIDs: nil,
+            scopeTargetIDs: nil,
+            announcePrefix: "末轮质疑收尾",
+            box: box
+        )
+        state = await retryTransientFailures(
+            sessionID: sessionID,
+            question: baseQuestion,
+            participants: participants,
+            providers: providers,
+            config: config,
+            state: state,
+            memberNames: memberNames,
+            box: box
+        )
+
         _ = try await generateAndPersistSummary(
             sessionID: sessionID,
             question: baseQuestion,
@@ -1284,6 +1473,7 @@ actor DiscussionOrchestrator {
         scopeShortIDs: Set<String>?,
         scopeTargetIDs: Set<UUID>?,
         announcePrefix: String,
+        phase: DiscussionPhase = .followUp,
         box: StreamBox
     ) async -> OrchestrationState {
         var state = state
@@ -1321,7 +1511,7 @@ actor DiscussionOrchestrator {
             let batch = await runSummonBatch(
                 sessionID: sessionID,
                 round: startRound + roundOffset,
-                phase: .followUp,
+                phase: phase,
                 question: baseQuestion,
                 participants: participants,
                 providers: providers,
@@ -1570,21 +1760,30 @@ actor DiscussionOrchestrator {
         return (pending, resolved, acts)
     }
 
+    /// 每个成员最新一条发言：仅当最新发言失败时才视为当前失败，历史失败已被后续成功覆盖。
+    nonisolated private static func latestFailedTurnByMember(in turns: [Turn]) -> [UUID: Turn] {
+        var latest: [UUID: Turn] = [:]
+        for turn in turns { latest[turn.memberID] = turn }
+        var failed: [UUID: Turn] = [:]
+        for (id, turn) in latest where turn.status == .failed { failed[id] = turn }
+        return failed
+    }
+
     /// 根据当前失败成员集合，为受影响质疑写入阻断原因（成功发言后自动解除）
     nonisolated private static func updateBlockedReasons(
         _ state: inout OrchestrationState,
         turns: [Turn],
         memberNames: [UUID: String]
     ) {
+        let failedByMember = latestFailedTurnByMember(in: turns)
         for index in state.pendingChallenges.indices {
-            let blockedIDs = state.pendingChallenges[index].requiredResponders.filter { state.failedMemberIDs.contains($0) }
+            let blockedIDs = state.pendingChallenges[index].requiredResponders.filter { failedByMember[$0] != nil }
             if blockedIDs.isEmpty {
                 state.pendingChallenges[index].blockedReason = nil
             } else {
                 let details = blockedIDs.compactMap { id -> String? in
                     guard let name = memberNames[id] else { return nil }
-                    let message = turns.last(where: { $0.memberID == id && $0.status == .failed })?.failure?.message
-                        ?? "未知错误"
+                    let message = failedByMember[id]?.failure?.message ?? "未知错误"
                     return "\(name) 因「\(message)」发言失败"
                 }
                 state.pendingChallenges[index].blockedReason = details.isEmpty ? nil : details.joined(separator: "；")
@@ -1599,13 +1798,11 @@ actor DiscussionOrchestrator {
             uniquingKeysWith: { first, _ in first }
         )
         let rebuilt = rebuildPendingChallenges(from: turns, nameByID: nameByID)
-        var failed: Set<UUID> = []
-        for turn in turns where turn.status == .failed { failed.insert(turn.memberID) }
         var state = OrchestrationState(
             pendingChallenges: rebuilt.pending,
             resolvedChallenges: rebuilt.resolved
         )
-        state.failedMemberIDs = failed
+        state.failedMemberIDs = Set(latestFailedTurnByMember(in: turns).keys)
         updateBlockedReasons(&state, turns: turns, memberNames: nameByID)
         let entries = (state.pendingChallenges + state.resolvedChallenges).map { challenge in
             ChallengeLedgerEntry(
@@ -1678,12 +1875,14 @@ actor DiscussionOrchestrator {
         targetMemberID: UUID?,
         citedTurnIDs: [UUID],
         config: DiscussionConfig,
+        retryOf: Turn? = nil,
+        timeoutMultiplier: Double = 1.0,
         box: StreamBox
     ) async -> TurnOutcome {
         _ = question
         let startedAt = Date()
         var turn = Turn(
-            id: UUID(),
+            id: retryOf?.id ?? UUID(),
             sessionID: sessionID,
             phase: phase,
             roundIndex: roundIndex,
@@ -1698,11 +1897,12 @@ actor DiscussionOrchestrator {
             promptTokens: nil,
             completionTokens: nil,
             latency: 0,
-            startedAt: startedAt,
+            startedAt: retryOf?.startedAt ?? startedAt,
             finishedAt: nil
         )
-        box.yield(.turnStarted(turn))
+        if retryOf == nil { box.yield(.turnStarted(turn)) }
         let counter = RetryCounter()
+        let baseTimeout = (member.binding.timeoutSeconds ?? config.requestTimeout) * timeoutMultiplier
 
         do {
             try await ensureVaultUnlocked(provider: provider, providerName: "未配置服务", box: box)
@@ -1716,7 +1916,7 @@ actor DiscussionOrchestrator {
                 temperature: member.binding.temperature ?? 0.7,
                 topP: member.binding.topP,
                 maxTokens: member.binding.maxTokens,
-                timeout: member.binding.timeoutSeconds ?? config.requestTimeout,
+                timeout: baseTimeout,
                 expectsJSON: false,
                 providerID: provider.id
             )
@@ -1727,8 +1927,11 @@ actor DiscussionOrchestrator {
                 globalMaxConcurrent: config.globalMaxConcurrent,
                 retryAttempts: config.retryAttempts,
                 retryBaseDelay: config.retryBaseDelay,
-                operation: { [clientFactory, provider, request, counter, vault] in
+                operation: { [clientFactory, provider, request, counter, vault, baseTimeout] attemptIndex in
                     counter.increment()
+                    let timeoutFactors: [Double] = [1.0, 1.5, 2.2]
+                    var attemptRequest = request
+                    attemptRequest.timeout = baseTimeout * timeoutFactors[min(attemptIndex, timeoutFactors.count - 1)]
                     let client: any LLMClient
                     do {
                         client = try clientFactory.makeClient(for: provider)
@@ -1737,15 +1940,19 @@ actor DiscussionOrchestrator {
                         await vault.waitUntilUnlocked()
                         client = try clientFactory.makeClient(for: provider)
                     }
-                    return try await client.complete(request)
+                    return try await client.complete(attemptRequest)
                 }
             )
             turn.content = response.text
             turn.promptTokens = response.promptTokens ?? TokenCounter.estimate(systemPrompt + userPrompt)
             turn.completionTokens = response.completionTokens ?? TokenCounter.estimate(response.text)
-            turn.latency = response.latency
+            turn.latency = Date().timeIntervalSince(startedAt)
             turn.finishedAt = Date()
-            try? await writer.appendTurn(turn, to: sessionID)
+            if retryOf != nil {
+                try? await writer.replaceTurn(turn, to: sessionID)
+            } else {
+                try? await writer.appendTurn(turn, to: sessionID)
+            }
             box.yield(.turnCompleted(turn))
         } catch let error as NetworkError {
             if Task.isCancelled {
@@ -1763,7 +1970,11 @@ actor DiscussionOrchestrator {
             )
             turn.latency = Date().timeIntervalSince(startedAt)
             turn.finishedAt = Date()
-            try? await writer.appendTurn(turn, to: sessionID)
+            if retryOf != nil {
+                try? await writer.replaceTurn(turn, to: sessionID)
+            } else {
+                try? await writer.appendTurn(turn, to: sessionID)
+            }
             box.yield(.turnFailed(turn, error))
         } catch {
             if Task.isCancelled {
@@ -1779,7 +1990,11 @@ actor DiscussionOrchestrator {
             )
             turn.latency = Date().timeIntervalSince(startedAt)
             turn.finishedAt = Date()
-            try? await writer.appendTurn(turn, to: sessionID)
+            if retryOf != nil {
+                try? await writer.replaceTurn(turn, to: sessionID)
+            } else {
+                try? await writer.appendTurn(turn, to: sessionID)
+            }
             box.yield(.turnFailed(turn, mapped))
         }
         return TurnOutcome(turn: turn)
@@ -1815,6 +2030,7 @@ actor DiscussionOrchestrator {
             providerID: provider.id
         )
         let clientFactory = factory
+        let baseTimeout = config.requestTimeout
         do {
             let response = try await scheduler.run(
                 providerID: provider.id,
@@ -1822,7 +2038,10 @@ actor DiscussionOrchestrator {
                 globalMaxConcurrent: config.globalMaxConcurrent,
                 retryAttempts: config.retryAttempts,
                 retryBaseDelay: config.retryBaseDelay,
-                operation: { [clientFactory, provider, request, vault] in
+                operation: { [clientFactory, provider, request, vault, baseTimeout] attemptIndex in
+                    let timeoutFactors: [Double] = [1.0, 1.5, 2.2]
+                    var attemptRequest = request
+                    attemptRequest.timeout = baseTimeout * timeoutFactors[min(attemptIndex, timeoutFactors.count - 1)]
                     let client: any LLMClient
                     do {
                         client = try clientFactory.makeClient(for: provider)
@@ -1830,7 +2049,7 @@ actor DiscussionOrchestrator {
                         await vault.waitUntilUnlocked()
                         client = try clientFactory.makeClient(for: provider)
                     }
-                    return try await client.complete(request)
+                    return try await client.complete(attemptRequest)
                 }
             )
             return response.text
@@ -1916,7 +2135,7 @@ actor DiscussionOrchestrator {
             let lines = group.challenges.map { challenge in
                 "- 正面回应 \(challenge.challengerName) 在 R\(challenge.roundIndex) 的质疑 [T\(DateFormatting.shortID(challenge.turnID))]：「\(challenge.excerpt)」"
             }.joined(separator: "\n")
-            let instruction = "主持人强制补位：请逐条正面回应以下尚未闭环的具体质疑，针对其前提假设给出可检验依据，不得回避或转移话题：\n\(lines)"
+            let instruction = "主持人强制补位：请逐条正面回应以下尚未闭环的具体质疑，针对其前提假设给出可检验依据，不得回避或转移话题；本轮只回应，不提出新质疑：\n\(lines)"
             let forced = Summon(
                 memberID: group.responder,
                 mode: .response,

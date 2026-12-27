@@ -189,11 +189,19 @@ enum SpeechActClassifier {
         let window = prefix(content, 400) + " " + String(challengeSentences) + " " + parenText
 
         let mentioned = memberIDs(matching: window, nameByID: nameByID, excluding: turn.memberID)
+        // 显式定向括号（如「质询（汪华·时机判断）」）优先决定范围，
+        // 不再被正文里「触发条件对全体竞争者同时成立」这类描述性短语误扩成全体质疑。
+        let explicitTargets = memberIDs(matching: directedText, nameByID: nameByID, excluding: turn.memberID)
+        let explicitAll = directedText.contains("全体") || directedText.contains("所有人")
+            || isExplicitAllAddress(in: window)
         let scope: TargetScope
         var targets = mentioned
-        if window.contains("对全体") || directedText.contains("全体") || directedText.contains("所有人") {
+        if explicitAll {
             scope = .all
             targets = nameByID.keys.filter { $0 != turn.memberID }.sorted { $0.uuidString < $1.uuidString }
+        } else if !explicitTargets.isEmpty {
+            scope = explicitTargets.count >= 2 ? .multiple : .specific
+            targets = explicitTargets
         } else if window.contains("双方") || window.contains("两派")
                     || window.contains("共同盲区") || window.contains("共识框架")
                     || window.contains("兼及") {
@@ -361,6 +369,14 @@ enum SpeechActClassifier {
             guard $0.numberOfRanges > 1 else { return nil }
             return ns.substring(with: $0.range(at: 1))
         }
+    }
+
+    /// 只认明确面向全场的号召（「质询（全体成员）」「向全体成员」「请所有人」等），
+    /// 避免「对全体竞争者」「对全体应用」这类描述性短语把定向质询误判为 .all。
+    private static func isExplicitAllAddress(in text: String) -> Bool {
+        let pattern = "(?:质询|质疑|回应|请|向|对|面向)[（(]?\\s*(?:全体成员|全体内阁|全体|所有人|大家)(?:[）)]|[，,。：:\\s]|$)"
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return false }
+        return regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil
     }
 
     private static func firstClaim(_ text: String) -> String {

@@ -77,6 +77,16 @@ final class SwiftDataSessionRepository: SessionRepository, DiscussionWriting {
         try context.save()
     }
 
+    /// 瞬时失败补偿：以同一 turn.id 原地替换失败记录，避免重复发言与账本污染。
+    func replaceTurn(_ turn: Turn, to sessionID: UUID) async throws {
+        let predicate = #Predicate<TurnRecord> { $0.id == turn.id && $0.sessionID == sessionID }
+        for record in try context.fetch(FetchDescriptor<TurnRecord>(predicate: predicate)) {
+            context.delete(record)
+        }
+        context.insert(TurnRecord(turn: turn))
+        try context.save()
+    }
+
     func replaceDisagreements(_ items: [Disagreement], for sessionID: UUID, round: Int) async throws {
         let predicate = #Predicate<DisagreementRecord> {
             $0.sessionID == sessionID && $0.roundIndex == round

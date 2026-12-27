@@ -21,7 +21,7 @@ struct DiscussionConfig: Codable, Sendable, Equatable {
     var maxSummonsPerRound: Int = 3
     var maxConcurrentPerProvider: Int = 3
     var globalMaxConcurrent: Int = 6
-    var requestTimeout: TimeInterval = 60
+    var requestTimeout: TimeInterval = 90
     var retryAttempts: Int = 3
     var retryBaseDelay: TimeInterval = 1.0
     var transcriptCharBudget: Int = 12_000

@@ -28,7 +28,7 @@ actor RequestScheduler {
         globalMaxConcurrent: Int,
         retryAttempts: Int,
         retryBaseDelay: TimeInterval,
-        operation: @escaping @Sendable () async throws -> T
+        operation: @escaping @Sendable (Int) async throws -> T
     ) async throws -> T {
         await globalSemaphore.updateLimit(globalMaxConcurrent)
         let providerSemaphore = semaphore(for: providerID, limit: maxConcurrentPerProvider)
@@ -91,47 +91,37 @@ actor RequestScheduler {
         configuredProviderLimit: Int,
         retryAttempts: Int,
         retryBaseDelay: TimeInterval,
-        operation: @escaping @Sendable () async throws -> T
+        operation: @escaping @Sendable (Int) async throws -> T
     ) async throws -> T {
         var attempt = 0
         var timeoutRetries = 0
+        let normalRetries = max(0, retryAttempts)
+        let timeoutRetryLimit = min(2, normalRetries)
+        let maxTotalAttempts = max(1, normalRetries + timeoutRetryLimit + 1)
 
         while true {
             try Task.checkCancellation()
             guard isOnline() else { throw NetworkError.networkUnavailable }
 
             do {
-                return try await operation()
+                // 传入当前尝试序号，调用方据此逐级放宽超时（慢响应不再两次都卡死在同一时限）
+                return try await operation(attempt)
             } catch let error as NetworkError {
-                let maxAttempts: Int
-                if case .timeout = error {
-                    maxAttempts = min(1, max(0, retryAttempts))
-                } else {
-                    maxAttempts = max(0, retryAttempts)
-                }
-
-                let currentAttemptsForError: Int
-                if case .timeout = error {
-                    currentAttemptsForError = timeoutRetries
-                } else {
-                    currentAttemptsForError = attempt
-                }
-
-                guard error.isRetryable, currentAttemptsForError < maxAttempts else {
+                let isTimeout: Bool
+                if case .timeout = error { isTimeout = true } else { isTimeout = false }
+                let allowed = isTimeout ? timeoutRetries < timeoutRetryLimit : attempt < normalRetries
+                guard error.isRetryable, allowed, attempt + 1 < maxTotalAttempts else {
                     throw error
                 }
+                let currentAttempt = attempt
+                if isTimeout { timeoutRetries += 1 }
+                attempt += 1
 
-                if case .timeout = error {
-                    timeoutRetries += 1
-                } else {
-                    attempt += 1
-                }
-
-                var delay = retryBaseDelay * pow(2.0, Double(currentAttemptsForError))
+                var delay = retryBaseDelay * pow(2.0, Double(min(currentAttempt, 3)))
                 delay *= Double.random(in: 0.5...1.0)
 
                 if case .rateLimited(let retryAfter) = error {
-                    onRateLimited?(currentAttemptsForError + 1, maxAttempts)
+                    onRateLimited?(currentAttempt + 1, normalRetries)
                     let strikes = (rateLimitStrikes[providerID] ?? 0) + 1
                     rateLimitStrikes[providerID] = strikes
                     if strikes >= 2 {
