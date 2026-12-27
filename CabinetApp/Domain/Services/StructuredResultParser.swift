@@ -29,15 +29,16 @@ enum StructuredResultParser {
         ]
         for (strategy, candidate) in candidates {
             guard !candidate.isEmpty, let object = jsonObject(from: candidate),
-                  let result = makeResult(from: object, strategy: strategy, rawText: rawText) else {
+                  let result = makeResult(from: object, strategy: strategy, rawText: rawText),
+                  isCredibleSummary(result) else {
                 continue
             }
             return result
         }
-        if let recovered = partialJSONRecovery(rawText) {
+        if let recovered = partialJSONRecovery(rawText), !Self.isMetaReasoning(recovered.finalConclusion) {
             return recovered
         }
-        if let sectioned = sectionFallback(rawText) {
+        if let sectioned = sectionFallback(rawText), Self.isCredibleSummary(sectioned) {
             return sectioned
         }
         return StructuredResult(
@@ -51,6 +52,96 @@ enum StructuredResultParser {
             confidence: nil,
             rawText: rawText,
             parseStrategy: .plainTextFallback
+        )
+    }
+
+    /// 主持人输出预检：过滤思维链/提示词复述/格式自语，绝不把它们当成结构化结论落地。
+    nonisolated static func isCredibleSummary(_ result: StructuredResult) -> Bool {
+        let all = ([result.finalConclusion]
+            + result.consensus + result.keyDisagreements
+            + result.reasoningBasis + result.risksAndOpenQuestions).joined(separator: "\n")
+        guard !isMetaReasoning(all) else { return false }
+        // 中文讨论的结论不得通篇英文或空泛到没有实质内容
+        let cjk = all.unicodeScalars.filter { ($0.value >= 0x4E00 && $0.value <= 0x9FFF) }.count
+        let letters = all.unicodeScalars.filter { ($0.value >= 0x41 && $0.value <= 0x5A) || ($0.value >= 0x61 && $0.value <= 0x7A) }.count
+        if letters > 80 && cjk < max(20, letters / 3) { return false }
+        guard result.finalConclusion.count >= 12 else { return false }
+        return true
+    }
+
+    nonisolated private static func isMetaReasoning(_ text: String) -> Bool {
+        let markers = [
+            "Wait —", "Wait —", "Wait,", "per user request", "The user's message contains",
+            "The user's final instruction", "The system prompt says", "So my output should be",
+            "One paragraph (", "Since this is the first summary", "there's a conflict",
+            "I can frame it", "I'll note that", "each section must have at least",
+            "请严格按系统提示中的", "输出一个完整闭合的对象", "no other titles",
+            "as an AI language model", "Let me think"
+        ]
+        return markers.contains { text.localizedCaseInsensitiveContains($0) }
+    }
+
+    /// UI「本地重新解析原文」入口：先剔除思维链/提示词复述行，再做一次更激进的字段抢救，
+    /// 避免与首次 parse 完全相同造成按钮空操作。
+    static func reparseForDisplay(_ rawText: String) -> StructuredResult {
+        let first = parse(rawText)
+        if isCredibleSummary(first),
+           first.parseStrategy != .plainTextFallback {
+            return first
+        }
+        let metaLineMarkers = [
+            "per user request", "The user's message contains", "The user's final instruction",
+            "The system prompt says", "So my output should be", "Wait —", "Wait,",
+            "One paragraph (", "Since this is the first summary", "I can frame it",
+            "I'll note that", "Each section must have at least", "请严格按系统提示中的",
+            "输出一个完整闭合的对象", "no other titles", "Original question:",
+            "Previous version conclusion:", "Closed-loop statistics:", "Full statements (excerpts):"
+        ]
+        let cleaned = rawText.components(separatedBy: .newlines)
+            .filter { line in
+                !metaLineMarkers.contains { line.localizedCaseInsensitiveContains($0) }
+            }
+            .joined(separator: "\n")
+        let retry = parse(cleaned)
+        if isCredibleSummary(retry), retry.parseStrategy != .plainTextFallback {
+            return retry
+        }
+        // 从残片中按「finalConclusion / consensus / keyDisagreements / ...」键值对抢救
+        if let salvaged = keyValueRecovery(cleaned), isCredibleSummary(salvaged) {
+            return salvaged
+        }
+        return StructuredResult(
+            finalConclusion: "原文含思维链或格式异常，未能恢复出可信的结构化结论；请展开「查看原始输出」核对，或重新发起汇总。",
+            consensus: [], keyDisagreements: [], reasoningBasis: [], risksAndOpenQuestions: [],
+            confidence: nil, rawText: rawText, parseStrategy: .plainTextFallback
+        )
+    }
+
+    private static func keyValueRecovery(_ text: String) -> StructuredResult? {
+        let fields: [(String, String)] = [
+            ("finalConclusion", "finalConclusion"), ("consensus", "consensus"),
+            ("keyDisagreements", "keyDisagreements"), ("reasoningBasis", "reasoningBasis"),
+            ("risksAndOpenQuestions", "risksAndOpenQuestions")
+        ]
+        var values: [String: String] = [:]
+        for (key, _) in fields {
+            if let value = extractJSONStringField(named: key, from: text) { values[key] = value }
+            else if let array = extractJSONStringArrayField(named: key, from: text), !array.isEmpty {
+                values[key] = array.joined(separator: "\n")
+            }
+        }
+        guard let conclusion = values["finalConclusion"], !isMetaReasoning(conclusion) else { return nil }
+        func lines(_ key: String) -> [String] {
+            (values[key] ?? "").components(separatedBy: "\n").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+        }
+        return StructuredResult(
+            finalConclusion: conclusion,
+            consensus: lines("consensus"),
+            keyDisagreements: lines("keyDisagreements"),
+            reasoningBasis: lines("reasoningBasis"),
+            risksAndOpenQuestions: lines("risksAndOpenQuestions"),
+            confidence: nil, rawText: text, parseStrategy: .repairedJSON
         )
     }
 

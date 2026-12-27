@@ -574,13 +574,13 @@ actor DiscussionOrchestrator {
         )
         let compactExtra = "\n\n重要：上一次输出未能解析或不完整。请直接输出简短、完整、可解析的 JSON 对象，5 项字段全部给出，每项最多 2 条、每条不超过 60 字，不要 Markdown 围栏或额外说明。"
         let sectionPrompt = """
-        你是汇总人。服务商可能忽略 JSON 模式，请改用 Markdown 五段式输出，标题必须逐字使用：
+        你是汇总人。请只按以下五个标题逐段输出结论，不要输出任何其他文字、推理、说明或对本指令的复述：
         ## 最终结论
         ## 主要共识
         ## 关键分歧
         ## 推理依据
         ## 风险与待确认事项
-        每段至少 1 条，内容来自实际发言，不得解释或输出其他标题。
+        每段至少 1 条，内容必须来自实际发言，不得编造。
         """
         let attempts: [(budget: Int, systemPrompt: String, temperature: Double, maxTokens: Int, expectsJSON: Bool)] = [
             (summaryBudget, baseSystemPrompt, 0.2, 4096, true),
@@ -617,7 +617,8 @@ actor DiscussionOrchestrator {
                 unresolvedText: unresolvedBlock,
                 priorConclusion: priorConclusion,
                 closureStats: closureStats,
-                compact: compact
+                compact: compact,
+                markdownSections: index == attempts.count - 1
             )
             do {
                 let text = try await callHost(
@@ -2656,7 +2657,7 @@ actor DiscussionOrchestrator {
         // 避免主持人如实输出「无共识」时被整包判失败并退回本地汇总。
         let filled = [result.consensus, result.keyDisagreements, result.reasoningBasis,
                       result.risksAndOpenQuestions].filter { !$0.isEmpty }.count
-        return filled >= 3
+        return filled >= 3 && StructuredResultParser.isCredibleSummary(result)
     }
 
     /// 为主持人 JSON 中留空的数组补一条如实说明，不编造共识或分歧。
@@ -2680,7 +2681,8 @@ actor DiscussionOrchestrator {
         unresolvedText: String,
         priorConclusion: String,
         closureStats: String,
-        compact: Bool
+        compact: Bool,
+        markdownSections: Bool = false
     ) -> String {
         let disagreementBlock = compact ? entryBoundedPrefix(disagreementsText, maxChars: 1000) : disagreementsText
         let unresolvedBlock = compact ? entryBoundedPrefix(unresolvedText, maxChars: 1000) : unresolvedText
@@ -2705,10 +2707,12 @@ actor DiscussionOrchestrator {
         全部发言记录（首轮 + 结论变化句 + 最近轮，节选）：
         \(transcript)
 
-        把相对上一版的维持 / 修正或翻转（附触发 [T短ID] 与成员）/ 新增 / 删除合并写进 finalConclusion 一段话；
+        把相对上一版的维持 / 修正或翻转（附触发 [T短ID] 与成员）/ 新增 / 删除合并写进最终结论一段话；
         不新增字段、不输出对照表；未闭环质疑按主题聚合成最多 2 条并写明已闭环与未闭环数量；
         『结论不翻转』及条件性证伪线不计入实质结论变化。
-        请严格按系统提示中的 5 项 JSON Schema 输出一个完整闭合的对象。
+        \(markdownSections
+            ? "请严格按以下五个标题输出 Markdown 五段式：## 最终结论 / ## 主要共识 / ## 关键分歧 / ## 推理依据 / ## 风险与待确认事项。每段至少 1 条，不要输出其他标题、推理过程或对本指令的复述。"
+            : "请严格按系统提示中的 5 项 JSON Schema 输出一个完整闭合的对象，不要解释文字。")
         """
     }
 

@@ -27,7 +27,7 @@ struct StructuredResultView: View {
                     message: "主持人输出不完整或格式异常；原文完整保留，可本地重新解析。",
                     actionTitle: "本地重新解析原文"
                 ) {
-                    onReparse(StructuredResultParser.parse(result.rawText))
+                    onReparse(StructuredResultParser.reparseForDisplay(result.rawText))
                 }
             }
 
