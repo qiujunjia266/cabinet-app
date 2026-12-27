@@ -126,8 +126,9 @@ enum StructuredResultParser {
         var values: [String: String] = [:]
         for (key, _) in fields {
             if let value = extractJSONStringField(named: key, from: text) { values[key] = value }
-            else if let array = extractJSONStringArrayField(named: key, from: text), !array.isEmpty {
-                values[key] = array.joined(separator: "\n")
+            else {
+                let array = extractJSONStringArrayField(named: key, from: text)
+                if !array.isEmpty { values[key] = array.joined(separator: "\n") }
             }
         }
         guard let conclusion = values["finalConclusion"], !isMetaReasoning(conclusion) else { return nil }
