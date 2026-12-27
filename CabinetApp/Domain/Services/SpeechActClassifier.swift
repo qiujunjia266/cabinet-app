@@ -546,10 +546,30 @@ enum SpeechActClassifier {
     }
 
     private static func extractSentences(_ text: String, markers: [String], limit: Int) -> [String] {
-        sentenceUnits(of: text).filter { unit in
-            markers.contains { unit.text.contains($0) }
+        let units = sentenceUnits(of: text)
+        var result: [String] = []
+        for (index, unit) in units.enumerated() {
+            let hit = markers.contains { unit.text.contains($0) }
                 || (unit.markerHint.map { hint in markers.contains { hint.contains($0) } } ?? false)
-        }.prefix(limit).map { prefix($0.text, limit: 130) }
+            guard hit else { continue }
+            var body = unit.text
+            // 句尾悬空冒号（「每道闸有可检验判据：」）时把紧随其后的 1~2 行正文补进来，
+            // 避免导出「推理依据」只剩标题而无实际判据。
+            if body.hasSuffix("：") || body.hasSuffix(":") {
+                let tail = units[(index + 1)..<min(index + 3, units.count)]
+                    .map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                if tail.isEmpty {
+                    body = String(body.dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+                } else {
+                    body = body + " " + tail.joined(separator: " ")
+                }
+            }
+            let cleaned = prefix(body, limit: 130)
+            if !result.contains(cleaned) { result.append(cleaned) }
+            if result.count >= limit { break }
+        }
+        return result
     }
 
     private static func parenthesized(in text: String) -> [String] {

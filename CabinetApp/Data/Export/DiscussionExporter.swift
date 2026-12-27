@@ -213,6 +213,9 @@ enum DiscussionExporter {
                 strategyNote = "主持人输出降级解析：\(result.parseStrategy.rawValue)"
             }
             lines += ["", "> 解析策略：\(strategyNote)"]
+            if let diagnostics = summaryDiagnostics(from: result.rawText), !diagnostics.isEmpty {
+                lines += ["> 汇总诊断：\(diagnostics)"]
+            }
             if let confidence = result.confidence {
                 lines += ["", "置信度：\(String(format: "%.2f", confidence))"]
             }
@@ -335,6 +338,14 @@ enum DiscussionExporter {
         let url = directory.appendingPathComponent(fileName)
         try content.write(to: url, atomically: true, encoding: .utf8)
         return url
+    }
+
+    /// 本地确定性汇总的 rawText 中带有诊断字段时，导出「汇总诊断」便于定位主持人汇总失败原因。
+    private static func summaryDiagnostics(from rawText: String) -> String? {
+        guard let data = rawText.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              object["__cabinetLocalSummary"] as? Bool == true else { return nil }
+        return object["__summaryDiagnostics"] as? String
     }
 
     private static func bulletList(_ items: [String]) -> [String] {

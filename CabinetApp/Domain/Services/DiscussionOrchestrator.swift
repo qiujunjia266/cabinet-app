@@ -663,6 +663,7 @@ actor DiscussionOrchestrator {
                 participants: participants,
                 priorResult: priorResult,
                 updateSinceRound: updateSinceRound,
+                diagnostics: diagnostics,
                 rawText: lastRawText
             )
         }()
@@ -2737,6 +2738,7 @@ actor DiscussionOrchestrator {
         participants: [Member],
         priorResult: StructuredResult?,
         updateSinceRound: Int,
+        diagnostics: [String] = [],
         rawText: String
     ) -> StructuredResult {
         let succeeded = turns.filter {
@@ -2798,6 +2800,7 @@ actor DiscussionOrchestrator {
             }
         }
         representative = remainingRepresentative
+        let consensusMemberIDs = Set(consensusGroups.flatMap { $0.map { $0.id } })
         let consensus = consensusGroups.map { group -> String in
             let roster = group.map { "\($0.memberName) [T\(DateFormatting.shortID($0.id))]" }
                 .joined(separator: "、")
@@ -2834,9 +2837,10 @@ actor DiscussionOrchestrator {
         // 推理依据：按规范主轴两端覆盖 + 可检验判据数量选取代表性立场，绝不以字数作为排序键
         var representativePicks: [Turn] = []
         var pickedIDs: Set<UUID> = []
-        func bestPick(from pool: [Turn], terms: [String], excluding picked: Set<UUID>) -> Turn? {
+        func bestPick(from pool: [Turn], terms: [String], excluding picked: Set<UUID>, allowConsensus: Bool) -> Turn? {
+            let blocked = allowConsensus ? picked : picked.union(consensusMemberIDs)
             let indexed = pool.enumerated().filter { _, turn in
-                !picked.contains(turn.id)
+                !blocked.contains(turn.id)
                     && terms.contains { term in
                         turn.content.contains(term) || (initialCores[turn.id] ?? "").contains(term)
                     }
@@ -2855,16 +2859,19 @@ actor DiscussionOrchestrator {
             : [DisagreementHeuristic.platformAxisTerms, DisagreementHeuristic.verticalAxisTerms]
         for terms in axisPairs {
             guard representativePicks.count < 2 else { break }
-            guard let pick = bestPick(from: representative, terms: terms, excluding: pickedIDs)
-                ?? bestPick(from: initial, terms: terms, excluding: pickedIDs) else { continue }
+            guard let pick = bestPick(from: representative, terms: terms, excluding: pickedIDs, allowConsensus: false)
+                ?? bestPick(from: initial, terms: terms, excluding: pickedIDs, allowConsensus: consensusMemberIDs.isEmpty) else { continue }
             representativePicks.append(pick)
             pickedIDs.insert(pick.id)
         }
         if representativePicks.count < 2 {
-            // 已有主轴分歧时只在主轴锚定的代表性立场中补齐，避免选到无关赛道（如预防医学）的发言。
+            // 已有主轴分歧时只在主轴锚定的代表性立场中补齐，避免选到无关赛道（如预防医学）的发言；
+            // 同时排除已归入「主要共识」的成员，避免同一人既在共识又在「非共识代表性立场」。
             let fallbackBase = disagreements.isEmpty ? (representative + initial) : representative
             let fallbackPool = fallbackBase.enumerated().filter { !pickedIDs.contains($0.element.id) }
-            for entry in fallbackPool.sorted(by: { lhs, rhs in
+            let nonConsensusPool = fallbackPool.filter { !consensusMemberIDs.contains($0.element.id) }
+            let chosenPool = nonConsensusPool.isEmpty ? fallbackPool : nonConsensusPool
+            for entry in chosenPool.sorted(by: { lhs, rhs in
                 let lhsEvidence = speechActs[lhs.element.id]?.evidencePoints.count ?? 0
                 let rhsEvidence = speechActs[rhs.element.id]?.evidencePoints.count ?? 0
                 return lhsEvidence == rhsEvidence ? lhs.offset < rhs.offset : lhsEvidence > rhsEvidence
@@ -2921,7 +2928,7 @@ actor DiscussionOrchestrator {
             ?? disagreements.first?.title
         let conclusion: String
         if let priorResult {
-            let priorHead = cleanExcerpt(priorResult.finalConclusion, limit: 70)
+            let priorHead = Self.corePriorConclusion(priorResult.finalConclusion)
             var incremental = "相对上一版「\(priorHead)」："
             incremental += updateCount > 0
                 ? "本轮新增 \(updateCount) 条实质结论变化声明；"
@@ -2957,8 +2964,48 @@ actor DiscussionOrchestrator {
             parseStrategy: .localDeterministic
         )
         var copy = result
-        copy.rawText = localSummaryRawText(result, fallback: rawText)
+        copy.rawText = localSummaryRawText(result, diagnostics: diagnostics, fallback: rawText)
         return copy
+    }
+
+    /// 剥离上一版结论中已有的「相对上一版「…」：」包装，避免多轮追问层层嵌套并把句子截断在半腰。
+    nonisolated private static func corePriorConclusion(_ text: String) -> String {
+        var current = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        for _ in 0..<5 {
+            guard current.hasPrefix("相对上一版「"),
+                  let end = current.range(of: "」：") else { break }
+            let innerStart = current.index(current.startIndex, offsetBy: "相对上一版「".count)
+            current = String(current[innerStart..<end.lowerBound])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        // 兼容历史脏数据中「相对上一版「…」」未闭合的嵌套前缀
+        while current.hasPrefix("相对上一版「") {
+            current = String(current.dropFirst("相对上一版「".count))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        while current.hasSuffix("」") {
+            current = String(current.dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if current.hasPrefix("首次汇总"), let colon = current.range(of: "：") {
+            current = String(current[colon.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        // 按完整分句截取，最多 90 字，避免硬截断在半个词上
+        let maxChars = 90
+        var head = String(current.prefix(maxChars))
+        for delimiter in ["。", "；", "！", "？"] {
+            if let cut = head.range(of: delimiter, options: .backwards),
+               cut.lowerBound > head.startIndex {
+                return String(head[..<cut.upperBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        for delimiter in ["，", "、", "："] {
+            if let cut = head.range(of: delimiter, options: .backwards),
+               cut.lowerBound > head.startIndex {
+                return String(head[..<cut.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines) + "…"
+            }
+        }
+        if current.count > maxChars { head.append("…") }
+        return head.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     /// 清除 Markdown 标记并按完整句截断，避免导出/界面出现「**①核心判断**」与半句「…」
@@ -2985,9 +3032,10 @@ actor DiscussionOrchestrator {
     /// 将本地汇总序列化为 5 项 JSON 并带本地汇总哨兵，保证「重新解析原文」不会被误标为「严格 JSON」
     nonisolated private static func localSummaryRawText(
         _ result: StructuredResult,
+        diagnostics: [String],
         fallback: String
     ) -> String {
-        let payload: [String: Any] = [
+        var payload: [String: Any] = [
             "__cabinetLocalSummary": true,
             "finalConclusion": result.finalConclusion,
             "consensus": result.consensus,
@@ -2995,6 +3043,7 @@ actor DiscussionOrchestrator {
             "reasoningBasis": result.reasoningBasis,
             "risksAndOpenQuestions": result.risksAndOpenQuestions
         ]
+        if !diagnostics.isEmpty { payload["__summaryDiagnostics"] = diagnostics.joined(separator: "；") }
         guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]),
               let text = String(data: data, encoding: .utf8) else {
             return fallback.isEmpty ? result.finalConclusion : fallback
