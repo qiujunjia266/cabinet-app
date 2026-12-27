@@ -390,58 +390,112 @@ enum SpeechActClassifier {
         return .none
     }
 
-    /// 标题与正文分离：先去 `**`、按空行分段，把纯标题段与其紧随的正文段用「：」合并后再切句，
-    /// 过滤过短或纯标题片段，避免「③最担心的反面情形」「可检验依据：」被当成证据/风险正文。
-    private static func blockSentences(of text: String) -> [String] {
+    private struct SentenceUnit {
+        let text: String
+        /// 当编号项紧跟「可检验依据：」等标题行时继承标题的证据属性
+        let markerHint: String?
+    }
+
+    /// 标题与正文分离：逐行扫描，把纯标题行与其紧随的非空行用「：」合并（避免重复冒号）；
+    /// 若此后紧跟 ①②③ / "- " 编号项，则编号项各自继承标题的证据属性，避免多层列举被漏抽。
+    private static func sentenceUnits(of text: String) -> [SentenceUnit] {
         let cleaned = text.replacingOccurrences(of: "**", with: "")
-        var paragraphs: [String] = []
-        var buffer: [String] = []
-        for line in cleaned.components(separatedBy: "\n") {
-            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.isEmpty {
-                if !buffer.isEmpty {
-                    paragraphs.append(buffer.joined(separator: "\n"))
-                    buffer.removeAll()
+        let lines = cleaned.components(separatedBy: "\n").map {
+            $0.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        var units: [SentenceUnit] = []
+        var activeEvidenceHeading: String? = nil
+        var index = 0
+        while index < lines.count {
+            let line = lines[index]
+            if line.isEmpty {
+                index += 1
+                continue
+            }
+            if isPureHeading(line) {
+                let heading = line.trimmingCharacters(in: CharacterSet(charactersIn: "：: \n"))
+                let carriesEvidence = evidenceMarkers.contains { line.contains($0) }
+                var next = index + 1
+                while next < lines.count && lines[next].isEmpty { next += 1 }
+                if next < lines.count {
+                    var items: [String] = []
+                    var cursor = next
+                    while cursor < lines.count {
+                        let candidate = lines[cursor]
+                        if candidate.isEmpty {
+                            if cursor + 1 < lines.count && isEnumeratedItem(lines[cursor + 1]) {
+                                cursor += 1
+                                continue
+                            }
+                            break
+                        }
+                        guard isEnumeratedItem(candidate) else { break }
+                        items.append(candidate)
+                        cursor += 1
+                    }
+                    if !items.isEmpty {
+                        let hint = carriesEvidence ? line : nil
+                        for item in items {
+                            let pieces = splitSentences(item)
+                            if let first = pieces.first {
+                                // 证据属性只赋予编号项的首句，避免项内「？」后的后半句再占一个证据名额
+                                units.append(SentenceUnit(text: first.text, markerHint: hint))
+                                units.append(contentsOf: pieces.dropFirst())
+                            }
+                        }
+                        activeEvidenceHeading = hint
+                        index = cursor
+                    } else {
+                        let body = lines[next]
+                        let joined = body.hasPrefix("：") ? heading + body : heading + "：" + body
+                        units.append(contentsOf: splitSentences(joined))
+                        activeEvidenceHeading = carriesEvidence ? line : nil
+                        index = next + 1
+                    }
+                } else {
+                    units.append(contentsOf: splitSentences(line))
+                    activeEvidenceHeading = nil
+                    index += 1
                 }
             } else {
-                buffer.append(trimmed)
-            }
-        }
-        if !buffer.isEmpty { paragraphs.append(buffer.joined(separator: "\n")) }
-
-        var merged: [String] = []
-        var index = 0
-        while index < paragraphs.count {
-            let paragraph = paragraphs[index]
-            if isPureHeading(paragraph), index + 1 < paragraphs.count {
-                let heading = paragraph.trimmingCharacters(in: CharacterSet(charactersIn: "：: \n"))
-                merged.append(heading + "：" + paragraphs[index + 1])
-                index += 2
-            } else {
-                merged.append(paragraph)
+                let hint = isEnumeratedItem(line) ? activeEvidenceHeading : nil
+                units.append(contentsOf: splitSentences(line, hint: hint))
+                if !isEnumeratedItem(line) { activeEvidenceHeading = nil }
                 index += 1
             }
         }
-
-        var result: [String] = []
-        for block in merged {
-            for raw in block.components(separatedBy: CharacterSet(charactersIn: "。！？；\n")) {
-                let sentence = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-                    .trimmingCharacters(in: CharacterSet(charactersIn: "-·• "))
-                guard sentence.count >= 8, !isPureHeading(sentence) else { continue }
-                result.append(sentence)
-            }
-        }
-        return result
+        return units
     }
 
+    private static func isEnumeratedItem(_ line: String) -> Bool {
+        let s = line.trimmingCharacters(in: CharacterSet(charactersIn: "-·• "))
+        if s.hasPrefix("①") || s.hasPrefix("②") || s.hasPrefix("③")
+            || s.hasPrefix("④") || s.hasPrefix("⑤") || s.hasPrefix("⑥") { return true }
+        return line.hasPrefix("- ") || line.hasPrefix("1.") || line.hasPrefix("2.") || line.hasPrefix("3.")
+    }
+
+    private static func splitSentences(_ block: String, hint: String? = nil) -> [SentenceUnit] {
+        block.components(separatedBy: CharacterSet(charactersIn: "。！？；\n"))
+            .map { raw in
+                raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                    .trimmingCharacters(in: CharacterSet(charactersIn: "-·• "))
+            }
+            .filter { $0.count >= 8 && !isPureHeading($0) }
+            .map { SentenceUnit(text: $0, markerHint: hint) }
+    }
+
+    /// 仅「以冒号结尾」或「整句仅编号+标题词（冒号后无 ≥4 字正文）」时判为纯标题；
+    /// 「③最担心的反面情形：政策催生的伪蓝海」这类标题+短正文属于合法业务句。
     private static func isPureHeading(_ text: String) -> Bool {
         var s = text.replacingOccurrences(of: "**", with: "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         s = s.trimmingCharacters(in: CharacterSet(charactersIn: "-·• "))
         guard !s.isEmpty else { return false }
-        // 仅以「：」结尾（如「可检验依据：」「**替代判断**：」）
-        if s.hasSuffix("：") || s.hasSuffix(":") { return true }
+        if let colon = s.firstIndex(of: "：") {
+            let body = s[s.index(after: colon)...].trimmingCharacters(in: .whitespacesAndNewlines)
+            return body.count < 4
+        }
+        if s.hasSuffix(":") { return true }
         // 仅 ①②③ 编号 + 标题词（如「③最担心的反面情形」「②最关键推理依据」）
         s = s.trimmingCharacters(in: CharacterSet(charactersIn: "①②③④⑤⑥⑦⑧⑨⑩"))
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -469,22 +523,14 @@ enum SpeechActClassifier {
         return body.isEmpty ? sentence : body
     }
 
-    /// 只从本人自述风险段抽取：优先「③最担心」之后的段落，或同句含「我担心/我最怕/我最大的担忧」；
-    /// 排除转述他人列出的反面情形，避免把质询里引用的对方风险误归属给质询者。
+    /// 只从本人自述风险句抽取：不切掉「③最担心」标记，先判整句是否自述风险
+    /// （含「③最担心 / 最担心 / 我担心 / 反面情形」且不含转述他人措辞），
+    /// 再用 stripLeadingRiskHeading 剥掉冗余标题前缀，保留冒号后业务正文。
     private static func selfRiskSentences(_ content: String) -> [String] {
-        let cleaned = content.replacingOccurrences(of: "**", with: "")
-        var candidates: [String] = []
-        if let start = cleaned.range(of: "③最担心") {
-            let tail = String(cleaned[start.upperBound...])
-            candidates.append(contentsOf: blockSentences(of: tail))
-        }
-        candidates.append(contentsOf: blockSentences(of: cleaned).filter { sentence in
-            selfRiskMarkers.contains { sentence.contains($0) }
-        })
         var result: [String] = []
-        for raw in candidates {
+        for raw in sentences(of: content) {
             guard !otherRiskMarkers.contains(where: { raw.contains($0) }),
-                  riskMarkers.contains(where: { raw.contains($0) }) else { continue }
+                  (riskMarkers + selfRiskMarkers).contains(where: { raw.contains($0) }) else { continue }
             let sentence = stripLeadingRiskHeading(raw)
             let trimmed = prefix(sentence, limit: 130)
             if !result.contains(trimmed) { result.append(trimmed) }
@@ -494,13 +540,14 @@ enum SpeechActClassifier {
     }
 
     private static func sentences(of text: String) -> [String] {
-        blockSentences(of: text)
+        sentenceUnits(of: text).map { $0.text }
     }
 
     private static func extractSentences(_ text: String, markers: [String], limit: Int) -> [String] {
-        sentences(of: text).filter { sentence in
-            markers.contains { sentence.contains($0) }
-        }.prefix(limit).map { prefix($0, limit: 130) }
+        sentenceUnits(of: text).filter { unit in
+            markers.contains { unit.text.contains($0) }
+                || (unit.markerHint.map { hint in markers.contains { hint.contains($0) } } ?? false)
+        }.prefix(limit).map { prefix($0.text, limit: 130) }
     }
 
     private static func parenthesized(in text: String) -> [String] {

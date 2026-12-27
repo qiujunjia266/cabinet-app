@@ -346,7 +346,7 @@ enum DiscussionExporter {
     private static func sanitizedDetail(_ detail: String, turns: [Turn]) -> String {
         var cleaned = detail
         let jargonPatterns = [
-            "本地确定性识别：[^。；]*",
+            "本地确定性识别：[^。；]*。?",
             "核心句相似度\\s*[0-9.]+",
             "发起质询/回应"
         ]
@@ -355,7 +355,7 @@ enum DiscussionExporter {
         }
         cleaned = cleaned.replacingOccurrences(of: "（）", with: "")
             .replacingOccurrences(of: "。。", with: "。")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: " 。；："))
         guard cleaned.contains("尚未正面回应") else { return cleaned }
         let pattern = "[^。；]*尚未正面回应\\s*\\[?T?([0-9A-Fa-f]{5,6})\\]?[^。；]*"
         guard let regex = try? NSRegularExpression(pattern: pattern),
@@ -368,14 +368,11 @@ enum DiscussionExporter {
         }
         let hasResponse = turns.contains { turn in
             guard turn.status == .succeeded, turn.startedAt >= challenged.startedAt else { return false }
-            // 回应者须属于被质疑者范围；第三方纯引用不得抹除未闭环指控
-            let isDirectResponder = turn.memberID == challenged.memberID
+            // 被质疑者本人回应、以其为对象的回应，或回应语境下引用其发言才算闭环；
+            // 第三方纯引用（.analysis / .challenge 且未指向被质疑者）不得抹除未闭环指控。
+            return turn.memberID == challenged.memberID
                 || turn.targetMemberID == challenged.memberID
-            let isThirdPartyPureCitation = !isDirectResponder
-                && turn.memberID != challenged.memberID
-                && turn.targetMemberID != challenged.memberID
-            return isDirectResponder
-                || (turn.citedTurnIDs.contains(challenged.id) && !isThirdPartyPureCitation)
+                || (turn.citedTurnIDs.contains(challenged.id) && turn.kind == .response)
         }
         guard hasResponse else { return cleaned }
         cleaned.replaceSubrange(range, with: "（相关质疑已在本场后续发言中正面回应，详见质疑闭环账本）")
