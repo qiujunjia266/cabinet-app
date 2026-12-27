@@ -8,7 +8,7 @@ final class SecretVault: SecretVaultProviding, @unchecked Sendable {
     private let keychain: KeychainStoring
     private let mutex = NSLock()
     private var cache: [String: String] = [:]
-    private var isUnlocked = false
+    private var unlockedFlag = false
     private var unlockWaiters: [CheckedContinuation<Void, Never>] = []
 
     init(keychain: KeychainStoring) {
@@ -18,7 +18,7 @@ final class SecretVault: SecretVaultProviding, @unchecked Sendable {
     var isUnlocked: Bool {
         mutex.lock()
         defer { mutex.unlock() }
-        return isUnlocked
+        return unlockedFlag
     }
 
     /// 生物识别通过后调用，将已存在的 Keychain 条目一次性读入内存，并唤醒等待解锁的在途讨论。
@@ -30,7 +30,7 @@ final class SecretVault: SecretVaultProviding, @unchecked Sendable {
         let waiters: [CheckedContinuation<Void, Never>]
         mutex.lock()
         cache = loaded
-        isUnlocked = true
+        unlockedFlag = true
         waiters = unlockWaiters
         unlockWaiters.removeAll()
         mutex.unlock()
@@ -39,7 +39,7 @@ final class SecretVault: SecretVaultProviding, @unchecked Sendable {
 
     func secret(for provider: ProviderConfig) throws -> String {
         mutex.lock()
-        let unlocked = isUnlocked
+        let unlocked = unlockedFlag
         let cached = cache[provider.keychainAccount]
         mutex.unlock()
         if unlocked, let secret = cached, !secret.isEmpty {
@@ -62,7 +62,7 @@ final class SecretVault: SecretVaultProviding, @unchecked Sendable {
     /// errSecInteractionNotAllowed / errSecNotAvailable 表示设备仍处于锁屏，不能当成未配置。
     func availability(for account: String) -> KeyAvailability {
         mutex.lock()
-        let cached = isUnlocked && !(cache[account] ?? "").isEmpty
+        let cached = unlockedFlag && !(cache[account] ?? "").isEmpty
         mutex.unlock()
         if cached { return .available }
         switch keychain.status(for: account) {
@@ -81,7 +81,7 @@ final class SecretVault: SecretVaultProviding, @unchecked Sendable {
     func waitUntilUnlocked() async {
         await withCheckedContinuation { continuation in
             mutex.lock()
-            if isUnlocked {
+            if unlockedFlag {
                 mutex.unlock()
                 continuation.resume()
                 return
@@ -116,7 +116,7 @@ final class SecretVault: SecretVaultProviding, @unchecked Sendable {
     func lock() {
         mutex.lock()
         cache.removeAll()
-        isUnlocked = false
+        unlockedFlag = false
         mutex.unlock()
     }
 }
