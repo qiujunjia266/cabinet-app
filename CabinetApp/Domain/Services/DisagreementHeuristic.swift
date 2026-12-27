@@ -11,6 +11,11 @@ enum DisagreementHeuristic {
         maxSummons: Int,
         allowHostSelfSummon: Bool
     ) -> HostDirection {
+        // 成对点名至少需要 2 个名额；额度不足时直接收敛，避免后续 validateDirection 截断成半对点名
+        guard maxSummons >= 2 else {
+            return HostDirection(disagreements: [], summons: [], converged: true,
+                                 hostNote: "R\(round) 点名额度不足，无法安排成对交叉质询，提前收敛。")
+        }
         let successful = turns.filter { $0.status == .succeeded && !$0.content.isEmpty }
         let byMember = Dictionary(grouping: successful, by: { $0.memberID })
         // 只从「能被 validateDirection 保留」的成员中选分歧对：
@@ -92,7 +97,8 @@ enum DisagreementHeuristic {
             allowHostSelfSummon: allowHostSelfSummon
         )
         guard let (left, right) = pair else { return [] }
-        let limit = min(max(1, maxSummons), 2)
+        guard maxSummons >= 2 else { return [] }
+        let limit = min(maxSummons, 2)
         var summons: [Summon] = [
             Summon(
                 memberID: left.id,
