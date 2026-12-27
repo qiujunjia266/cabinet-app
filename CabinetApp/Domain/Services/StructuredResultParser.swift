@@ -35,7 +35,7 @@ enum StructuredResultParser {
             }
             return result
         }
-        if let recovered = partialJSONRecovery(rawText), !Self.isMetaReasoning(recovered.finalConclusion) {
+        if let recovered = partialJSONRecovery(rawText), Self.isCredibleSummary(recovered) {
             return recovered
         }
         if let sectioned = sectionFallback(rawText), Self.isCredibleSummary(sectioned) {
@@ -95,12 +95,13 @@ enum StructuredResultParser {
     }
 
     nonisolated static func isMetaLinePrefix(_ line: String) -> Bool {
-        line.range(of: metaLinePrefixPattern, options: .regularExpression) != nil
+        line.range(of: metaLinePrefixPattern, options: [.regularExpression, .caseInsensitive]) != nil
     }
 
+    /// 与 isMetaLine 保持同一两级口径：全量 metaMarkers 由 isMetaLine 逐行判定，
+    /// 尾注类标记仍由 stripEnglishScaffold 裁剪，不误拒「中文 + 英文尾注」的 JSON 字段。
     nonisolated static func isMetaReasoning(_ text: String) -> Bool {
-        if metaMarkers.contains(where: { text.localizedCaseInsensitiveContains($0) }) { return true }
-        return text.components(separatedBy: .newlines).contains { isMetaLinePrefix($0) }
+        text.components(separatedBy: .newlines).contains { isMetaLine($0) || isMetaLinePrefix($0) }
     }
 
     /// 纯英文自语行：字母 ≥24 且汉字 ≤3 且 汉字*3 < 字母数；
@@ -119,17 +120,17 @@ enum StructuredResultParser {
         var cleaned = line
         cleaned = cleaned.replacingOccurrences(
             of: #"^[-*•>]?\s*(?:In\s+one|One)\s+paragraph\s*:\s*"#,
-            with: "", options: .regularExpression
+            with: "", options: [.regularExpression, .caseInsensitive]
         )
         // "塔勒布's remaining: ..." → "塔勒布：..."，保留发言人归属与中文实质
         cleaned = cleaned.replacingOccurrences(
             of: #"^([-*•>]?\s*)([一-鿿A-Za-z]{1,12})'s\s+remaining\s*:\s*"#,
-            with: "$1$2：", options: .regularExpression
+            with: "$1$2：", options: [.regularExpression, .caseInsensitive]
         )
         // 裁行尾英文自语尾巴（L29 / L32），保留中文分歧名
         cleaned = cleaned.replacingOccurrences(
             of: #"\s+-\s+(?:partially converged on|mostly closed but).*$"#,
-            with: "", options: .regularExpression
+            with: "", options: [.regularExpression, .caseInsensitive]
         )
         cleaned = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty, !isMetaLine(cleaned), !isMetaLinePrefix(cleaned),
@@ -399,7 +400,7 @@ enum StructuredResultParser {
             let closes = trimmed.filter { $0 == close }.count
             if opens != closes || (open == close && opens % 2 != 0) { return true }
         }
-        let terminators: Set<Character> = ["。", "！", "？", "；", ".", "!", "?", "」"]
+        let terminators: Set<Character> = ["。", "！", "？", "；", ".", "!", "?", "」", "）", "】", "”", "\"", "…"]
         guard let last = trimmed.last else { return true }
         return !terminators.contains(last)
     }
