@@ -44,10 +44,9 @@ struct ProviderEditorView: View {
                     .disableAutocorrection(true)
                 TextField("默认模型", text: $draft.defaultModel)
                     .autocapitalization(.none)
-                TextEditor(text: $modelsText)
-                    .frame(minHeight: 100)
+                FormTextEditor(text: $modelsText, minHeight: 100, placeholder: "每行一个可选模型")
                 Text("每行一个可选模型；Base URL 与模型列表均可自由编辑。")
-                    .font(Theme.caption)
+                    .font(Theme.caption2)
                     .foregroundStyle(Theme.secondaryText)
             }
 
@@ -65,16 +64,17 @@ struct ProviderEditorView: View {
                 } else {
                     StatusBadge(kind: .plain("未保存密钥", Theme.warning))
                 }
-                Text("保存时先进行生物识别验证，密钥写入 kSecAttrAccessibleWhenUnlockedThisDeviceOnly，不进入 iCloud 备份、日志或导出文件。")
-                    .font(Theme.caption)
-                    .foregroundStyle(Theme.secondaryText)
+                InfoNotice(
+                    kind: .info,
+                    message: "保存时先进行生物识别验证，密钥写入 kSecAttrAccessibleWhenUnlockedThisDeviceOnly，不进入 iCloud 备份、日志或导出文件。"
+                )
             }
 
             if let statusMessage {
-                Section { Text(statusMessage).foregroundStyle(Theme.success) }
+                Section { InfoNotice(kind: .success, message: statusMessage) }
             }
             if let errorMessage {
-                Section { Text(errorMessage).foregroundStyle(Theme.danger) }
+                Section { InfoNotice(kind: .danger, message: errorMessage) }
             }
 
             if provider != nil {

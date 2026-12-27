@@ -84,100 +84,125 @@ struct DiscussionLaunchView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: Theme.spacingLoose) {
+                hero
+
                 VStack(alignment: .leading, spacing: Theme.spacing) {
-                    Text("发起内阁讨论").font(Theme.title)
-                    Text("独立初轮 → 主持人识别分歧与点名质询 → 五部分结构化结论 → 可继续追问或指定角色二次辩论")
-                        .font(Theme.caption)
-                        .foregroundStyle(Theme.secondaryText)
-                }
-
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("讨论问题").font(Theme.sectionTitle)
+                    SectionHeader("讨论问题", systemImage: "text.bubble")
                     TextEditor(text: $viewModel.question)
-                        .frame(minHeight: 110)
-                        .padding(8)
-                        .background(Theme.card, in: RoundedRectangle(cornerRadius: Theme.radiusSmall))
+                        .scrollContentBackground(.hidden)
+                        .font(Theme.body)
+                        .frame(minHeight: 120)
+                        .padding(Theme.spacingTight)
+                        .background(Theme.elevatedCard, in: RoundedRectangle(cornerRadius: Theme.radiusMedium))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: Theme.radiusMedium)
+                                .strokeBorder(Theme.hairline, lineWidth: 0.75)
+                        )
                     Text("示例：我该接受大厂稳定岗位，还是加入早期 AI 创业公司担任核心成员？")
-                        .font(Theme.caption)
+                        .font(Theme.caption2)
                         .foregroundStyle(Theme.secondaryText)
                 }
+                .surfaceCard()
 
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        Text("参与成员（已选 \(viewModel.selectedMemberIDs.count) 位）").font(Theme.sectionTitle)
-                        Spacer()
+                VStack(alignment: .leading, spacing: Theme.spacingTight) {
+                    HStack(spacing: Theme.spacingTight) {
+                        SectionHeader("参与成员（已选 \(viewModel.selectedMemberIDs.count) 位）",
+                                      systemImage: "person.3.fill")
+                        Spacer(minLength: 0)
                         Button("全选") { viewModel.selectedMemberIDs = Set(viewModel.members.map { $0.id }) }
-                            .font(Theme.caption)
+                            .font(Theme.caption2.weight(.semibold))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(Theme.brandTint, in: Capsule())
+                            .buttonStyle(.plain)
                         Button("仅核心") {
                             viewModel.selectedMemberIDs = Set(viewModel.members.filter { $0.tier == .core }.map { $0.id })
                         }
-                        .font(Theme.caption)
+                        .font(Theme.caption2.weight(.semibold))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Theme.brandTint, in: Capsule())
+                        .buttonStyle(.plain)
                     }
+
                     ForEach(viewModel.members) { member in
-                        HStack {
+                        let selected = viewModel.selectedMemberIDs.contains(member.id)
+                        HStack(spacing: Theme.spacingTight) {
+                            MemberAvatar(name: member.name, size: 36, isHost: member.id == viewModel.hostID)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(member.name).font(Theme.subheadline)
+                                Text(member.roleDefinition)
+                                    .font(Theme.caption2)
+                                    .foregroundStyle(Theme.secondaryText)
+                                    .lineLimit(1)
+                            }
+                            Spacer(minLength: 0)
                             Button {
-                                if viewModel.selectedMemberIDs.contains(member.id) {
+                                showPresetInfo = member
+                            } label: {
+                                Image(systemName: "info.circle")
+                                    .font(.subheadline)
+                                    .foregroundStyle(Theme.secondaryText)
+                                    .frame(width: 32, height: 44)
+                            }
+                            .buttonStyle(.plain)
+                            Button {
+                                if selected {
                                     viewModel.selectedMemberIDs.remove(member.id)
                                 } else {
                                     viewModel.selectedMemberIDs.insert(member.id)
                                 }
                             } label: {
-                                Image(systemName: viewModel.selectedMemberIDs.contains(member.id)
-                                      ? "checkmark.square.fill" : "square")
-                                    .foregroundStyle(Theme.accent)
+                                Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                                    .font(.title3)
+                                    .foregroundStyle(selected ? Theme.brand : Theme.tertiaryText)
+                                    .frame(width: 36, height: 44)
                             }
                             .buttonStyle(.plain)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(member.name).font(.subheadline.weight(.medium))
-                                Text(member.roleDefinition).font(Theme.caption).foregroundStyle(Theme.secondaryText).lineLimit(1)
-                            }
-                            Spacer()
-                            Button {
-                                showPresetInfo = member
-                            } label: {
-                                Image(systemName: "info.circle").foregroundStyle(Theme.secondaryText)
-                            }
-                            .buttonStyle(.plain)
+                            .accessibilityLabel(selected ? "取消选择 \(member.name)" : "选择 \(member.name)")
                         }
-                        .padding(.vertical, 4)
+                        .padding(.horizontal, Theme.spacingTight)
+                        .frame(minHeight: 52)
+                        .background(selected ? Theme.brandTint : Color.clear,
+                                    in: RoundedRectangle(cornerRadius: Theme.radiusSmall))
                     }
                 }
+                .surfaceCard()
 
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("主持人与轮次").font(Theme.sectionTitle)
+                VStack(alignment: .leading, spacing: Theme.spacing) {
+                    SectionHeader("主持人与轮次", systemImage: "slider.horizontal.3")
                     Picker("主持人", selection: $viewModel.hostID) {
                         Text("自动（首位成员）").tag(UUID?.none)
                         ForEach(viewModel.members) { Text($0.name).tag(Optional($0.id)) }
                     }
                     Stepper("质询轮数：\(viewModel.rounds)（0 表示仅初轮+汇总）", value: $viewModel.rounds, in: 0...5)
+                        .font(Theme.subheadline)
                 }
+                .surfaceCard()
 
                 let missing = viewModel.missingKeyProviderNames
                 if !missing.isEmpty {
-                    Text("部分服务尚未配置 API Key：\(missing.joined(separator: "、"))。缺失成员将记为失败发言，不会中断全场。")
-                        .font(Theme.caption)
-                        .foregroundStyle(Theme.warning)
+                    InfoNotice(
+                        kind: .warning,
+                        title: "部分服务尚未配置 API Key",
+                        message: "\(missing.joined(separator: "、"))。缺失成员将记为失败发言，不会中断全场。"
+                    )
                 }
 
                 if let error = viewModel.errorMessage {
-                    Text(error).font(Theme.caption).foregroundStyle(Theme.danger)
+                    InfoNotice(kind: .danger, message: error)
                 }
 
-                Button {
+                PrimaryActionButton(
+                    title: "开始讨论",
+                    systemImage: "sparkles",
+                    isLoading: viewModel.isStarting
+                ) {
                     Task { await viewModel.start(container: container, router: router) }
-                } label: {
-                    HStack {
-                        if viewModel.isStarting { ProgressView() }
-                        Text("开始讨论").fontWeight(.semibold)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding()
-                    .background(Theme.accent, in: RoundedRectangle(cornerRadius: Theme.radiusMedium))
-                    .foregroundStyle(.white)
                 }
-                .disabled(viewModel.isStarting)
             }
-            .padding()
+            .padding(Theme.spacing)
+            .readableWidth()
         }
         .background(Theme.background)
         .sheet(item: $showPresetInfo) { member in
@@ -194,4 +219,24 @@ struct DiscussionLaunchView: View {
         .onChange(of: viewModel.hostID) { _, _ in viewModel.refreshMissingKeys(container: container) }
     }
 
+    private var hero: some View {
+        VStack(alignment: .leading, spacing: Theme.spacing) {
+            HStack(spacing: Theme.spacing) {
+                BrandMark(size: 56)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("发起内阁讨论")
+                        .font(Theme.display)
+                    Rectangle()
+                        .fill(Theme.gold)
+                        .frame(width: 36, height: 2)
+                        .cornerRadius(1)
+                }
+                Spacer(minLength: 0)
+            }
+            Text("独立初轮 → 主持人识别分歧与点名质询 → 五部分结构化结论 → 可继续追问或指定角色二次辩论")
+                .font(Theme.caption)
+                .foregroundStyle(Theme.secondaryText)
+        }
+        .padding(.top, Theme.spacingTight)
+    }
 }

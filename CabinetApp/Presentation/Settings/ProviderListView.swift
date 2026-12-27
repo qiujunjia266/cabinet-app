@@ -10,25 +10,36 @@ struct ProviderListView: View {
         List {
             Section {
                 ForEach(providers) { provider in
+                    let configured = keyStatus[provider.keychainAccount] == true
                     NavigationLink {
                         ProviderEditorView(provider: provider)
                     } label: {
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack {
-                                Text(provider.name).font(.subheadline.weight(.semibold))
-                                Spacer()
-                                StatusBadge(kind: .plain(
-                                    keyStatus[provider.keychainAccount] == true ? "已配置 Key" : "待填 Key",
-                                    keyStatus[provider.keychainAccount] == true ? Theme.success : Theme.warning
-                                ))
+                        HStack(spacing: Theme.spacingTight) {
+                            Image(systemName: "server.rack")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(configured ? Theme.success : Theme.brand)
+                                .frame(width: 36, height: 36)
+                                .background((configured ? Theme.success : Theme.brand).opacity(0.12),
+                                            in: RoundedRectangle(cornerRadius: Theme.radiusSmall))
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack {
+                                    Text(provider.name).font(Theme.subheadline)
+                                    Spacer(minLength: 0)
+                                    StatusBadge(kind: .plain(
+                                        configured ? "已配置 Key" : "待填 Key",
+                                        configured ? Theme.success : Theme.warning
+                                    ))
+                                }
+                                Text(provider.baseURLString)
+                                    .font(Theme.mono)
+                                    .foregroundStyle(Theme.secondaryText)
+                                    .lineLimit(1)
+                                Text("默认模型：\(provider.defaultModel)")
+                                    .font(Theme.caption2)
+                                    .foregroundStyle(Theme.secondaryText)
                             }
-                            Text(provider.baseURLString)
-                                .font(Theme.mono)
-                                .foregroundStyle(Theme.secondaryText)
-                            Text("默认模型：\(provider.defaultModel)")
-                                .font(Theme.caption)
-                                .foregroundStyle(Theme.secondaryText)
                         }
+                        .padding(.vertical, Theme.spacingTight)
                     }
                 }
             } header: {
@@ -37,6 +48,7 @@ struct ProviderListView: View {
                 Text("仅保存 Base URL、模型列表与非流式 /chat/completions 兼容配置；删除服务会同时清除对应钥匙串条目。")
             }
         }
+        .listStyle(.insetGrouped)
         .navigationTitle("服务提供方")
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {

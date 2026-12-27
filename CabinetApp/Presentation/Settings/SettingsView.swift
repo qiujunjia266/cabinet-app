@@ -32,17 +32,28 @@ struct SettingsView: View {
                 Stepper("失败重试：\(draft.config.retryAttempts) 次", value: $draft.config.retryAttempts, in: 0...5)
                 Stepper("上下文字符预算：\(draft.config.transcriptCharBudget)", value: $draft.config.transcriptCharBudget, in: 4000...24000, step: 2000)
                 Text("上下文按当前字符预算 \(draft.config.transcriptCharBudget) 裁剪，采用初轮全保留 + 最近轮优先，不做 tokenizer 计算。")
-                    .font(Theme.caption)
+                    .font(Theme.caption2)
                     .foregroundStyle(Theme.secondaryText)
             }
+            .font(Theme.subheadline)
 
             Section("配置与服务") {
-                NavigationLink("服务提供方（5 家预设可编辑）") { ProviderListView() }
-                NavigationLink("安全与密钥") { SecuritySettingsView() }
+                NavigationLink {
+                    ProviderListView()
+                } label: {
+                    Label("服务提供方（5 家预设可编辑）", systemImage: "server.rack")
+                }
+                NavigationLink {
+                    SecuritySettingsView()
+                } label: {
+                    Label("安全与密钥", systemImage: "lock.shield")
+                }
             }
 
             if let savedNotice {
-                Section { Text(savedNotice).foregroundStyle(Theme.success) }
+                Section {
+                    InfoNotice(kind: .success, message: savedNotice)
+                }
             }
         }
         .navigationTitle("设置")

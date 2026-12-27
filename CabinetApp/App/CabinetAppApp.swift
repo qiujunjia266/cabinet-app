@@ -53,6 +53,7 @@ struct RootView: View {
             }
             .tag(AppRouter.Tab.settings)
         }
+        .tint(Theme.brand)
         .fullScreenCover(isPresented: Bindable(router).showLiveView) {
             if let sessionID = router.activeSessionID {
                 NavigationStack {

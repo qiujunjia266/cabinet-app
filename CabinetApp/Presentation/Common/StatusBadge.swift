@@ -55,7 +55,7 @@ struct StatusBadge: View {
                 case .terminated: return Theme.secondaryText
                 case .failed: return Theme.danger
                 }
-            case .phase: return Theme.info
+            case .phase: return Theme.brand
             case .parseStrategy(let value):
                 switch value {
                 case .strictJSON, .fencedJSON, .balancedBraceJSON, .repairedJSON: return Theme.success
@@ -70,16 +70,50 @@ struct StatusBadge: View {
             case .plain(_, let color): return color
             }
         }
+
+        var icon: String? {
+            switch self {
+            case .status(let value):
+                switch value {
+                case .inProgress: return "circle.fill"
+                case .paused: return "pause.fill"
+                case .completed: return "checkmark.circle.fill"
+                case .terminated: return "stop.circle.fill"
+                case .failed: return "xmark.octagon.fill"
+                }
+            case .phase: return nil
+            case .parseStrategy: return nil
+            case .severity(let value):
+                switch value {
+                case .high: return "exclamationmark.triangle.fill"
+                case .medium, .low: return nil
+                }
+            case .plain: return nil
+            }
+        }
     }
 
     let kind: Kind
 
     var body: some View {
-        Text(kind.title)
-            .font(.caption2.weight(.semibold))
-            .foregroundStyle(kind.color)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .background(kind.color.opacity(0.12), in: Capsule())
+        HStack(spacing: 4) {
+            if let icon = kind.icon {
+                Image(systemName: icon)
+                    .font(.system(size: 8))
+                    .accessibilityHidden(true)
+            }
+            Text(kind.title)
+                .font(.system(.caption2, design: .rounded, weight: .semibold))
+                .lineLimit(1)
+        }
+        .foregroundStyle(kind.color)
+        .padding(.horizontal, 9)
+        .padding(.vertical, 5)
+        .background(kind.color.opacity(0.12), in: Capsule())
+        .overlay(
+            Capsule()
+                .strokeBorder(kind.color.opacity(0.24), lineWidth: 0.75)
+        )
+        .fixedSize(horizontal: true, vertical: false)
     }
 }

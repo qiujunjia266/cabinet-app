@@ -16,29 +16,48 @@ struct SessionDetailView: View {
         Group {
             if let snapshot {
                 ScrollView {
-                    VStack(alignment: .leading, spacing: Theme.spacing) {
-                        VStack(alignment: .leading, spacing: 8) {
+                    VStack(alignment: .leading, spacing: Theme.spacingLoose) {
+                        VStack(alignment: .leading, spacing: Theme.spacingTight) {
                             HStack {
                                 StatusBadge(kind: .status(snapshot.status))
                                 StatusBadge(kind: .phase(snapshot.phase))
-                                Spacer()
-                                Text(DateFormatting.string(from: snapshot.createdAt))
-                                    .font(Theme.caption)
-                                    .foregroundStyle(Theme.secondaryText)
+                                Spacer(minLength: 0)
+                                StatChip(text: DateFormatting.string(from: snapshot.createdAt))
                             }
-                            Text(snapshot.title).font(Theme.title)
-                            Text("主持人：\(snapshot.hostMemberName) · 配置轮数：\(snapshot.roundsConfigured)")
-                                .font(Theme.caption)
-                                .foregroundStyle(Theme.secondaryText)
+                            Text(snapshot.title)
+                                .font(Theme.display)
+                                .padding(.top, 4)
+                            HStack(spacing: Theme.spacingTight) {
+                                StatChip(text: "主持人：\(snapshot.hostMemberName)")
+                                StatChip(text: "配置轮数：\(snapshot.roundsConfigured)")
+                                Spacer(minLength: 0)
+                            }
                             Text("原始问题：\(snapshot.question)")
                                 .font(Theme.body)
+                                .lineSpacing(3)
                                 .textSelection(.enabled)
+                                .padding(.top, 4)
                             Text("Token：入 \(snapshot.usage.promptTokens) / 出 \(snapshot.usage.completionTokens)\(snapshot.usage.isEstimated ? "（估算）" : "") · 总耗时 \(DateFormatting.duration(snapshot.usage.totalLatency))")
                                 .font(Theme.caption2)
-                                .foregroundStyle(.tertiary)
+                                .foregroundStyle(Theme.tertiaryText)
                         }
-                        .padding()
-                        .background(Theme.card, in: RoundedRectangle(cornerRadius: Theme.radiusMedium))
+                        .padding(Theme.spacing)
+                        .background(Theme.elevatedCard, in: RoundedRectangle(cornerRadius: Theme.radiusLarge))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: Theme.radiusLarge)
+                                .strokeBorder(Theme.gold.opacity(0.22), lineWidth: 0.75)
+                        )
+                        .overlay(alignment: .top) {
+                            LinearGradient(
+                                colors: [Theme.gold.opacity(0.65), Theme.gold.opacity(0.04)],
+                                startPoint: .leading,
+                                endPoint: .trailing
+                            )
+                            .frame(height: 3)
+                            .padding(.horizontal, Theme.spacingLoose)
+                            .cornerRadius(1.5)
+                        }
+                        .shadow(color: Theme.shadowColor, radius: 6, x: 0, y: 2)
 
                         if let result = localResult ?? snapshot.result {
                             StructuredResultView(result: result) { updated in
@@ -46,28 +65,22 @@ struct SessionDetailView: View {
                             }
                         }
 
-                        Button {
+                        PrimaryActionButton(
+                            title: "对同一问题继续讨论 / 指定角色二次辩论",
+                            systemImage: "plus.bubble"
+                        ) {
                             router.presentLive(sessionID: sessionID)
-                        } label: {
-                            HStack {
-                                Image(systemName: "plus.bubble")
-                                Text("对同一问题继续讨论 / 指定角色二次辩论")
-                                    .fontWeight(.semibold)
-                            }
-                            .frame(maxWidth: .infinity)
-                            .padding()
-                            .background(Theme.accent, in: RoundedRectangle(cornerRadius: Theme.radiusMedium))
-                            .foregroundStyle(.white)
                         }
 
                         if !snapshot.followUps.isEmpty {
                             VStack(alignment: .leading, spacing: Theme.spacingTight) {
-                                Text("追问与二次辩论记录（\(snapshot.followUps.count)）").font(Theme.sectionTitle)
+                                SectionHeader("追问与二次辩论记录（\(snapshot.followUps.count)）",
+                                              systemImage: "bubble.left.and.bubble.right")
                                 ForEach(snapshot.followUps) { item in
-                                    VStack(alignment: .leading, spacing: 4) {
+                                    VStack(alignment: .leading, spacing: 6) {
                                         HStack {
-                                            Text(modeTitle(item.mode)).font(.subheadline.weight(.semibold))
-                                            Spacer()
+                                            Text(modeTitle(item.mode)).font(Theme.subheadline)
+                                            Spacer(minLength: 0)
                                             Text("R\(item.startRound)–R\(item.endRound)")
                                                 .font(Theme.caption2)
                                                 .foregroundStyle(Theme.secondaryText)
@@ -81,20 +94,19 @@ struct SessionDetailView: View {
                                             Text(item.text).font(Theme.caption).textSelection(.enabled)
                                         }
                                     }
-                                    .padding()
-                                    .background(Theme.card, in: RoundedRectangle(cornerRadius: Theme.radiusSmall))
+                                    .surfaceCard()
                                 }
                             }
                         }
 
                         if !snapshot.disagreements.isEmpty {
                             VStack(alignment: .leading, spacing: Theme.spacingTight) {
-                                Text("分歧记录").font(Theme.sectionTitle)
+                                SectionHeader("分歧记录", systemImage: "bolt", tint: Theme.gold)
                                 ForEach(snapshot.disagreements) { item in
-                                    VStack(alignment: .leading, spacing: 4) {
+                                    VStack(alignment: .leading, spacing: 6) {
                                         HStack {
-                                            Text(item.title).font(.subheadline.weight(.semibold))
-                                            Spacer()
+                                            Text(item.title).font(Theme.subheadline)
+                                            Spacer(minLength: 0)
                                             StatusBadge(kind: .severity(item.severity))
                                         }
                                         Text(item.detail).font(Theme.caption)
@@ -104,14 +116,13 @@ struct SessionDetailView: View {
                                                 .foregroundStyle(Theme.secondaryText)
                                         }
                                     }
-                                    .padding()
-                                    .background(Theme.card, in: RoundedRectangle(cornerRadius: Theme.radiusSmall))
+                                    .surfaceCard()
                                 }
                             }
                         }
 
                         VStack(alignment: .leading, spacing: Theme.spacingTight) {
-                            Text("全部发言（\(snapshot.turns.count)）").font(Theme.sectionTitle)
+                            SectionHeader("全部发言（\(snapshot.turns.count)）", systemImage: "bubble.left.and.bubble.right.fill")
                             ForEach(snapshot.turns) { turn in
                                 TurnCardView(
                                     turn: turn,
@@ -121,13 +132,17 @@ struct SessionDetailView: View {
                             }
                         }
                     }
-                    .padding()
+                    .padding(Theme.spacing)
+                    .readableWidth()
                 }
             } else if let errorMessage {
                 VStack(spacing: Theme.spacing) {
-                    Text(errorMessage).foregroundStyle(Theme.danger)
-                    Text("该讨论记录可能已被删除").font(Theme.caption).foregroundStyle(Theme.secondaryText)
+                    InfoNotice(kind: .danger, title: "无法加载讨论记录", message: errorMessage)
+                    Text("该讨论记录可能已被删除")
+                        .font(Theme.caption)
+                        .foregroundStyle(Theme.secondaryText)
                 }
+                .padding(Theme.spacing)
             } else {
                 ProgressView()
             }

@@ -227,15 +227,10 @@ struct DiscussionLiveView: View {
                 VStack(alignment: .leading, spacing: Theme.spacing) {
                     header
                     if let hint = viewModel.rateLimitHint {
-                        Text(hint).font(Theme.caption).foregroundStyle(Theme.warning)
+                        InfoNotice(kind: .warning, title: "请求限流", message: hint)
                     }
                     if let directive = viewModel.hostDirective {
-                        HStack(alignment: .top) {
-                            Image(systemName: "megaphone").foregroundStyle(Theme.info)
-                            Text("主持人：\(directive)").font(Theme.caption)
-                        }
-                        .padding()
-                        .background(Theme.info.opacity(0.08), in: RoundedRectangle(cornerRadius: Theme.radiusSmall))
+                        InfoNotice(kind: .info, title: "主持人指令", message: directive)
                     }
                     if !viewModel.followUps.isEmpty {
                         followUpsSection
@@ -259,25 +254,19 @@ struct DiscussionLiveView: View {
                         .id(turn.id)
                     }
                     if let error = viewModel.errorMessage {
-                        Text(error).font(Theme.caption).foregroundStyle(Theme.danger)
+                        InfoNotice(kind: .danger, message: error)
                     }
                     if canStartFollowUp {
-                        Button {
+                        PrimaryActionButton(
+                            title: "继续讨论此问题 / 指定角色二次辩论",
+                            systemImage: "bubble.left.and.bubble.right"
+                        ) {
                             showFollowUpComposer = true
-                        } label: {
-                            HStack {
-                                Image(systemName: "bubble.left.and.bubble.right")
-                                Text("继续讨论此问题 / 指定角色二次辩论")
-                                    .fontWeight(.semibold)
-                            }
-                            .frame(maxWidth: .infinity)
-                            .padding()
-                            .background(Theme.accent, in: RoundedRectangle(cornerRadius: Theme.radiusMedium))
-                            .foregroundStyle(.white)
                         }
                     }
                 }
-                .padding()
+                .padding(Theme.spacing)
+                .readableWidth()
             }
             .background(Theme.background)
             .onChange(of: viewModel.turns.count) { _, _ in
@@ -378,39 +367,51 @@ struct DiscussionLiveView: View {
             HStack {
                 StatusBadge(kind: .phase(viewModel.currentPhase))
                 StatusBadge(kind: .status(viewModel.status))
-                Spacer()
+                Spacer(minLength: 0)
                 if let usage = viewModel.session?.usage {
-                    Text("\(usage.promptTokens + usage.completionTokens) tok\(usage.isEstimated ? "（估算）" : "")")
-                        .font(Theme.caption)
-                        .foregroundStyle(Theme.secondaryText)
+                    StatChip(text: "\(usage.promptTokens + usage.completionTokens) tok\(usage.isEstimated ? "（估算）" : "")")
                 }
             }
             if let question = viewModel.session?.question {
-                Text(question).font(Theme.sectionTitle)
+                Text(question)
+                    .font(Theme.title)
+                    .lineSpacing(3)
+                    .padding(.top, 4)
             }
-            Text("已完成 \(viewModel.turns.filter { $0.status == .succeeded }.count) 条发言 · \(viewModel.disagreements.count) 项分歧 · \(viewModel.followUps.count) 次追问")
-                .font(Theme.caption)
-                .foregroundStyle(Theme.secondaryText)
+            HStack(spacing: Theme.spacingTight) {
+                StatChip(text: "\(viewModel.turns.filter { $0.status == .succeeded }.count) 条发言")
+                StatChip(text: "\(viewModel.disagreements.count) 项分歧")
+                StatChip(text: "\(viewModel.followUps.count) 次追问")
+                Spacer(minLength: 0)
+            }
+            .padding(.top, 4)
         }
-        .padding()
-        .background(Theme.card, in: RoundedRectangle(cornerRadius: Theme.radiusMedium))
+        .padding(Theme.spacing)
+        .background(Theme.elevatedCard, in: RoundedRectangle(cornerRadius: Theme.radiusLarge))
+        .overlay(
+            RoundedRectangle(cornerRadius: Theme.radiusLarge)
+                .strokeBorder(Theme.gold.opacity(0.20), lineWidth: 0.75)
+        )
+        .shadow(color: Theme.shadowColor, radius: 6, x: 0, y: 2)
     }
 
     private var followUpsSection: some View {
         VStack(alignment: .leading, spacing: Theme.spacingTight) {
-            Text("追问与二次辩论记录（\(viewModel.followUps.count)）").font(Theme.sectionTitle)
+            SectionHeader("追问与二次辩论记录（\(viewModel.followUps.count)）",
+                          systemImage: "bubble.left.and.bubble.right")
             ForEach(viewModel.followUps) { item in
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: 6) {
                     HStack {
-                        Text(modeTitle(item.mode)).font(.subheadline.weight(.semibold))
+                        Text(modeTitle(item.mode)).font(Theme.subheadline)
                         Spacer()
                         Text("R\(item.startRound)–R\(item.endRound)")
                             .font(Theme.caption2)
                             .foregroundStyle(Theme.secondaryText)
                     }
                     if !item.targetMemberNames.isEmpty {
-                        Text("点名：\(item.targetMemberNames.joined(separator: "、"))")
-                            .font(Theme.caption)
+                        Label("点名：\(item.targetMemberNames.joined(separator: "、"))",
+                              systemImage: "person.crop.circle.badge.checkmark")
+                            .font(Theme.caption2)
                             .foregroundStyle(Theme.info)
                     }
                     if !item.text.isEmpty {
@@ -418,28 +419,26 @@ struct DiscussionLiveView: View {
                     }
                     Text(DateFormatting.string(from: item.createdAt))
                         .font(Theme.caption2)
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(Theme.tertiaryText)
                 }
-                .padding()
-                .background(Theme.card, in: RoundedRectangle(cornerRadius: Theme.radiusSmall))
+                .surfaceCard(padding: Theme.spacing, radius: Theme.radiusMedium)
             }
         }
     }
 
     private var disagreementsSection: some View {
         VStack(alignment: .leading, spacing: Theme.spacingTight) {
-            Text("主持人识别的分歧").font(Theme.sectionTitle)
+            SectionHeader("主持人识别的分歧", systemImage: "bolt", tint: Theme.gold)
             ForEach(viewModel.disagreements) { item in
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: 6) {
                     HStack {
-                        Text(item.title).font(.subheadline.weight(.semibold))
-                        Spacer()
+                        Text(item.title).font(Theme.subheadline)
+                        Spacer(minLength: 0)
                         StatusBadge(kind: .severity(item.severity))
                     }
                     Text(item.detail).font(Theme.caption).foregroundStyle(Theme.secondaryText)
                 }
-                .padding()
-                .background(Theme.card, in: RoundedRectangle(cornerRadius: Theme.radiusSmall))
+                .surfaceCard(padding: Theme.spacing, radius: Theme.radiusMedium)
             }
         }
     }

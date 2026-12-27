@@ -27,22 +27,26 @@ struct FollowUpComposerView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: Theme.spacingLoose) {
                     VStack(alignment: .leading, spacing: Theme.spacingTight) {
-                        Text("围绕同一问题继续讨论").font(Theme.title)
+                        HStack(spacing: Theme.spacingTight) {
+                            Image(systemName: "plus.bubble")
+                                .font(.title3.weight(.semibold))
+                                .foregroundStyle(Theme.gold)
+                            Text("围绕同一问题继续讨论").font(Theme.display)
+                        }
                         Text("不会新建讨论：本轮发言会追加到同一场记录，并基于全部发言重新更新五部分结构化结论。")
                             .font(Theme.caption)
                             .foregroundStyle(Theme.secondaryText)
                     }
 
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("原始问题").font(Theme.sectionTitle)
+                    VStack(alignment: .leading, spacing: Theme.spacingTight) {
+                        SectionHeader("原始问题", systemImage: "quote.bubble")
                         Text(session.question).font(Theme.body).textSelection(.enabled)
                     }
-                    .padding()
-                    .background(Theme.card, in: RoundedRectangle(cornerRadius: Theme.radiusSmall))
+                    .surfaceCard()
 
                     if let result = session.result {
                         DisclosureGroup("参考上一版结构化结论", isExpanded: $showConclusion) {
-                            VStack(alignment: .leading, spacing: 8) {
+                            VStack(alignment: .leading, spacing: Theme.spacingTight) {
                                 Text(result.finalConclusion).font(Theme.caption).textSelection(.enabled)
                                 Text("关键分歧：\(result.keyDisagreements.joined(separator: "；"))")
                                     .font(Theme.caption)
@@ -51,15 +55,14 @@ struct FollowUpComposerView: View {
                                     .font(Theme.caption)
                                     .foregroundStyle(Theme.secondaryText)
                             }
-                            .padding(.top, 8)
+                            .padding(.top, Theme.spacingTight)
                         }
                         .font(Theme.sectionTitle)
-                        .padding()
-                        .background(Theme.card, in: RoundedRectangle(cornerRadius: Theme.radiusSmall))
+                        .surfaceCard()
                     }
 
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("讨论方式").font(Theme.sectionTitle)
+                    VStack(alignment: .leading, spacing: Theme.spacing) {
+                        SectionHeader("讨论方式", systemImage: "square.stack.3d.up")
                         Picker("讨论方式", selection: $mode) {
                             Text("自由追问").tag(FollowUpMode.question)
                             Text("指定角色辩论").tag(FollowUpMode.debate)
@@ -69,127 +72,144 @@ struct FollowUpComposerView: View {
                         Text(modeDescription)
                             .font(Theme.caption)
                             .foregroundStyle(Theme.secondaryText)
-                        Text("当前未闭环质疑：\(unresolvedCount) 条；输入含「收尾 / 未闭环 / 逐条回应」将执行逐条回应而非新增质疑。")
-                            .font(Theme.caption)
-                            .foregroundStyle(Theme.info)
+                        InfoNotice(
+                            kind: .info,
+                            message: "当前未闭环质疑：\(unresolvedCount) 条；输入含「收尾 / 未闭环 / 逐条回应」将执行逐条回应而非新增质疑。"
+                        )
                         if !closureHint.isEmpty {
-                            Text(closureHint)
-                                .font(Theme.caption.weight(.medium))
-                                .foregroundStyle(Theme.accent)
+                            InfoNotice(kind: .closure, message: closureHint)
                         }
                     }
+                    .surfaceCard()
 
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack {
-                            Text(mode == .question
-                                 ? "指定角色（可选，已选 \(selectedMemberIDs.count) 位）"
-                                 : "点名角色（已选 \(selectedMemberIDs.count) 位）").font(Theme.sectionTitle)
-                            Spacer()
+                    VStack(alignment: .leading, spacing: Theme.spacingTight) {
+                        HStack(spacing: Theme.spacingTight) {
+                            SectionHeader(mode == .question
+                                          ? "指定角色（可选，已选 \(selectedMemberIDs.count) 位）"
+                                          : "点名角色（已选 \(selectedMemberIDs.count) 位）",
+                                          systemImage: "person.3.fill")
+                            Spacer(minLength: 0)
                             Button("全选") { selectedMemberIDs = Set(members.map { $0.id }) }
-                                .font(Theme.caption)
+                                .font(Theme.caption2.weight(.semibold))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(Theme.brandTint, in: Capsule())
+                                .buttonStyle(.plain)
                             Button("清空") { selectedMemberIDs.removeAll() }
-                                .font(Theme.caption)
+                                .font(Theme.caption2.weight(.semibold))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(Theme.brandTint, in: Capsule())
+                                .buttonStyle(.plain)
                         }
                         ForEach(members) { member in
-                                HStack {
-                                    Button {
-                                        if selectedMemberIDs.contains(member.id) {
-                                            selectedMemberIDs.remove(member.id)
-                                        } else {
-                                            selectedMemberIDs.insert(member.id)
+                            let selected = selectedMemberIDs.contains(member.id)
+                            HStack(spacing: Theme.spacingTight) {
+                                MemberAvatar(name: member.name, size: 34,
+                                             isHost: member.id == session.hostMemberID)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 6) {
+                                        Text(member.name).font(Theme.subheadline)
+                                        if member.id == session.hostMemberID {
+                                            Text("主持人")
+                                                .font(Theme.caption2.weight(.semibold))
+                                                .foregroundStyle(Theme.gold)
                                         }
-                                    } label: {
-                                        Image(systemName: selectedMemberIDs.contains(member.id)
-                                              ? "checkmark.square.fill" : "square")
-                                            .foregroundStyle(Theme.accent)
                                     }
-                                    .buttonStyle(.plain)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        HStack(spacing: 6) {
-                                            Text(member.name).font(.subheadline.weight(.medium))
-                                            if member.id == session.hostMemberID {
-                                                Text("主持人").font(Theme.caption2).foregroundStyle(Theme.info)
-                                            }
-                                        }
-                                        Text(member.roleDefinition)
-                                            .font(Theme.caption)
-                                            .foregroundStyle(Theme.secondaryText)
-                                            .lineLimit(1)
-                                    }
-                                    Spacer()
+                                    Text(member.roleDefinition)
+                                        .font(Theme.caption2)
+                                        .foregroundStyle(Theme.secondaryText)
+                                        .lineLimit(1)
                                 }
-                                .contentShape(Rectangle())
-                                .onTapGesture {
-                                    if selectedMemberIDs.contains(member.id) {
-                                        selectedMemberIDs.remove(member.id)
-                                    } else {
-                                        selectedMemberIDs.insert(member.id)
-                                    }
-                                }
-                                .padding(.vertical, 4)
+                                Spacer(minLength: 0)
+                                Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                                    .font(.title3)
+                                    .foregroundStyle(selected ? Theme.brand : Theme.tertiaryText)
+                                    .frame(width: 32, height: 44)
                             }
+                            .padding(.horizontal, Theme.spacingTight)
+                            .frame(minHeight: 50)
+                            .background(selected ? Theme.brandTint : Color.clear,
+                                        in: RoundedRectangle(cornerRadius: Theme.radiusSmall))
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                if selectedMemberIDs.contains(member.id) {
+                                    selectedMemberIDs.remove(member.id)
+                                } else {
+                                    selectedMemberIDs.insert(member.id)
+                                }
+                            }
+                        }
                         Text("可点名任意一名或多名角色，含主持人（主持人本轮将以成员身份发言）；仅点名 1 位时会自动安排一位对立角色发起交叉质询。")
-                            .font(Theme.caption)
+                            .font(Theme.caption2)
                             .foregroundStyle(Theme.secondaryText)
+                            .padding(.top, 4)
                     }
+                    .surfaceCard()
 
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text(mode == .question ? "你的追问（必填）" : "补充说明 / 具体指令（选填）")
-                            .font(Theme.sectionTitle)
+                    VStack(alignment: .leading, spacing: Theme.spacing) {
+                        SectionHeader(mode == .question ? "你的追问（必填）" : "补充说明 / 具体指令（选填）",
+                                      systemImage: "square.and.pencil")
                         TextEditor(text: $text)
-                            .frame(minHeight: 100)
-                            .padding(8)
-                            .background(Theme.card, in: RoundedRectangle(cornerRadius: Theme.radiusSmall))
+                            .scrollContentBackground(.hidden)
+                            .font(Theme.body)
+                            .frame(minHeight: 110)
+                            .padding(Theme.spacingTight)
+                            .background(Theme.elevatedCard, in: RoundedRectangle(cornerRadius: Theme.radiusMedium))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: Theme.radiusMedium)
+                                    .strokeBorder(Theme.hairline, lineWidth: 0.75)
+                            )
                         ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 8) {
+                            HStack(spacing: Theme.spacingTight) {
                                 ForEach(quickPrompts, id: \.self) { prompt in
                                     Button {
                                         text = text.isEmpty ? prompt : text + "\n" + prompt
                                     } label: {
                                         Text(prompt)
-                                            .font(Theme.caption)
-                                            .padding(.horizontal, 10)
-                                            .padding(.vertical, 6)
-                                            .background(Theme.accent.opacity(0.10), in: Capsule())
+                                            .font(Theme.caption2)
+                                            .foregroundStyle(Theme.brand)
+                                            .padding(.horizontal, 12)
+                                            .padding(.vertical, 8)
+                                            .background(Theme.brandTint, in: Capsule())
+                                            .overlay(
+                                                Capsule()
+                                                    .strokeBorder(Theme.brand.opacity(0.16), lineWidth: 0.75)
+                                            )
                                     }
                                     .buttonStyle(.plain)
                                 }
                             }
                         }
                     }
+                    .surfaceCard()
 
                     if let error = validationError {
-                        Text(error).font(Theme.caption).foregroundStyle(Theme.warning)
+                        InfoNotice(kind: .warning, message: error)
                     }
 
                     if !membersMissingKey.isEmpty {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text(missingKeyMessage)
-                                .font(Theme.caption)
-                                .foregroundStyle(Theme.warning)
-                            Button("排除缺 Key 成员") {
-                                selectedMemberIDs.subtract(membersMissingKey.map { $0.id })
-                            }
-                            .font(Theme.caption)
+                        InfoNotice(
+                            kind: .warning,
+                            title: "部分成员缺少 API Key",
+                            message: missingKeyMessage,
+                            actionTitle: "排除缺 Key 成员"
+                        ) {
+                            selectedMemberIDs.subtract(membersMissingKey.map { $0.id })
                         }
-                        .padding()
-                        .background(Theme.warning.opacity(0.08), in: RoundedRectangle(cornerRadius: Theme.radiusSmall))
                     }
 
-                    Button {
+                    PrimaryActionButton(
+                        title: "发起本轮讨论",
+                        systemImage: "arrow.up.right.circle",
+                        isDisabled: validationError != nil
+                    ) {
                         onStart(draftRequest)
                         dismiss()
-                    } label: {
-                        Text("发起本轮讨论")
-                            .fontWeight(.semibold)
-                            .frame(maxWidth: .infinity)
-                            .padding()
-                            .background(Theme.accent, in: RoundedRectangle(cornerRadius: Theme.radiusMedium))
-                            .foregroundStyle(.white)
                     }
-                    .disabled(validationError != nil)
                 }
-                .padding()
+                .padding(Theme.spacing)
+                .readableWidth()
             }
             .background(Theme.background)
             .navigationTitle("继续讨论")

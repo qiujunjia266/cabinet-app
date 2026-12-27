@@ -10,13 +10,14 @@ struct SecuritySettingsView: View {
                 Label {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("设备所有者验证")
+                            .font(Theme.subheadline)
                         Text("真机使用 LocalAuthentication.deviceOwnerAuthentication；模拟器调试时自动降级跳过。")
-                            .font(Theme.caption)
+                            .font(Theme.caption2)
                             .foregroundStyle(Theme.secondaryText)
                     }
                 } icon: {
                     Image(systemName: container.auth.isAvailable ? "faceid" : "lock.slash")
-                        .foregroundStyle(Theme.accent)
+                        .foregroundStyle(Theme.brand)
                 }
                 Toggle("前台返回时要求重新解锁", isOn: Binding(
                     get: { container.settings.requireBiometry },
@@ -25,9 +26,10 @@ struct SecuritySettingsView: View {
             }
 
             Section("密钥生命周期") {
-                Text("API Key 仅保存在本机钥匙串（WhenUnlockedThisDeviceOnly，不进 iCloud 备份）。讨论期间从内存解锁态读取；退到后台或点击锁库立即清零。")
-                    .font(Theme.caption)
-                    .foregroundStyle(Theme.secondaryText)
+                InfoNotice(
+                    kind: .info,
+                    message: "API Key 仅保存在本机钥匙串（WhenUnlockedThisDeviceOnly，不进 iCloud 备份）。讨论期间从内存解锁态读取；退到后台或点击锁库立即清零。"
+                )
                 Button("立即锁库", role: .destructive) {
                     container.lockSecrets()
                     message = "内存密钥已清零，下次讨论前需重新解锁"
@@ -43,14 +45,15 @@ struct SecuritySettingsView: View {
                     }
                 }
                 if let message {
-                    Text(message).font(Theme.caption)
+                    InfoNotice(kind: .success, message: message)
                 }
             }
 
             Section("脱敏说明") {
-                Text("日志自动屏蔽 Authorization、x-api-key 与 sk- 开头的密钥；SwiftData 与分享导出使用白名单字段，绝不包含任何 Key。")
-                    .font(Theme.caption)
-                    .foregroundStyle(Theme.secondaryText)
+                InfoNotice(
+                    kind: .info,
+                    message: "日志自动屏蔽 Authorization、x-api-key 与 sk- 开头的密钥；SwiftData 与分享导出使用白名单字段，绝不包含任何 Key。"
+                )
             }
         }
         .navigationTitle("安全与密钥")

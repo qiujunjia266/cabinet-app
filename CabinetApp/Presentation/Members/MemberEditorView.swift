@@ -59,36 +59,36 @@ struct MemberEditorView: View {
             }
 
             Section("心智模型与启发式（每行一条）") {
-                TextEditor(text: $mentalModelsText)
-                    .frame(minHeight: 110)
-                    .overlay(alignment: .topLeading) {
-                        if mentalModelsText.isEmpty { Text("核心心智模型").foregroundStyle(.tertiary).padding(.top, 8).padding(.leading, 4) }
-                    }
-                TextEditor(text: $heuristicsText)
-                    .frame(minHeight: 80)
-                    .overlay(alignment: .topLeading) {
-                        if heuristicsText.isEmpty { Text("决策启发式").foregroundStyle(.tertiary).padding(.top, 8).padding(.leading, 4) }
-                    }
+                FormTextEditor(text: $mentalModelsText, minHeight: 110, placeholder: "核心心智模型")
+                FormTextEditor(text: $heuristicsText, minHeight: 80, placeholder: "决策启发式")
             }
 
             Section("适用场景、警告与触发词") {
-                TextEditor(text: $scenariosText).frame(minHeight: 70)
-                TextEditor(text: $warningsText).frame(minHeight: 70)
+                FormTextEditor(text: $scenariosText, minHeight: 70, placeholder: "适用场景")
+                FormTextEditor(text: $warningsText, minHeight: 70, placeholder: "使用警告")
                 TextField("触发词（以顿号分隔）", text: $triggersText)
             }
 
             Section("提示词定制") {
-                TextEditor(text: Binding(
-                    get: { draft.promptOverride ?? "" },
-                    set: { draft.promptOverride = $0.isEmpty ? nil : $0 }
-                )).frame(minHeight: 70)
+                FormTextEditor(
+                    text: Binding(
+                        get: { draft.promptOverride ?? "" },
+                        set: { draft.promptOverride = $0.isEmpty ? nil : $0 }
+                    ),
+                    minHeight: 70,
+                    placeholder: "自定义提示词"
+                )
                 Text("自定义提示词将替代预设角色说明；追加提示词会附在讨论纪律之前。")
-                    .font(Theme.caption)
+                    .font(Theme.caption2)
                     .foregroundStyle(Theme.secondaryText)
-                TextEditor(text: Binding(
-                    get: { draft.promptAppend ?? "" },
-                    set: { draft.promptAppend = $0.isEmpty ? nil : $0 }
-                )).frame(minHeight: 70)
+                FormTextEditor(
+                    text: Binding(
+                        get: { draft.promptAppend ?? "" },
+                        set: { draft.promptAppend = $0.isEmpty ? nil : $0 }
+                    ),
+                    minHeight: 70,
+                    placeholder: "追加提示词"
+                )
             }
 
             Section("模型绑定") {
@@ -120,7 +120,7 @@ struct MemberEditorView: View {
 
             if let errorMessage {
                 Section {
-                    Text(errorMessage).foregroundStyle(Theme.danger)
+                    InfoNotice(kind: .danger, message: errorMessage)
                 }
             }
 

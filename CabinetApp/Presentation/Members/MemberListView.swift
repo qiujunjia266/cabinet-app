@@ -45,7 +45,7 @@ struct MemberListView: View {
     var body: some View {
         List {
             if let error = viewModel.errorMessage {
-                Section { Text(error).foregroundStyle(Theme.danger) }
+                Section { InfoNotice(kind: .danger, message: error) }
             }
             ForEach(tiers, id: \.self) { tier in
                 Section(tierTitle(tier)) {
@@ -53,23 +53,26 @@ struct MemberListView: View {
                         NavigationLink {
                             MemberDetailView(member: member, viewModel: viewModel, onEdit: { editingMember = $0 })
                         } label: {
-                            HStack {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(member.name).font(.subheadline.weight(.semibold))
+                            HStack(spacing: Theme.spacingTight) {
+                                MemberAvatar(name: member.name, size: 38)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(member.name).font(Theme.subheadline)
                                     Text(member.roleDefinition)
-                                        .font(Theme.caption)
+                                        .font(Theme.caption2)
                                         .foregroundStyle(Theme.secondaryText)
                                         .lineLimit(1)
                                 }
-                                Spacer()
+                                Spacer(minLength: 0)
                                 StatusBadge(kind: .plain(member.isBuiltIn ? "预设" : "自定义",
-                                                         member.isBuiltIn ? Theme.info : Theme.success))
+                                                         member.isBuiltIn ? Theme.brand : Theme.gold))
                             }
+                            .padding(.vertical, Theme.spacingTight)
                         }
                     }
                 }
             }
         }
+        .listStyle(.insetGrouped)
         .navigationTitle("内阁成员")
         .toolbar {
             ToolbarItem(placement: .topBarLeading) { Button("恢复预设") { showRestoreConfirm = true } }
@@ -114,19 +117,40 @@ struct MemberDetailView: View {
 
     var body: some View {
         ScrollView {
-            VStack(spacing: Theme.spacing) {
-                Toggle("参与讨论", isOn: Binding<Bool>(
-                    get: { member.isEnabled },
-                    set: { newValue in applyEnabled(newValue) }
-                ))
-                .padding()
-                .background(Theme.card, in: RoundedRectangle(cornerRadius: Theme.radiusMedium))
+            VStack(spacing: Theme.spacingLoose) {
+                HStack(spacing: Theme.spacing) {
+                    MemberAvatar(name: member.name, size: 44)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(member.name).font(Theme.title)
+                        Text(member.roleDefinition)
+                            .font(Theme.caption2)
+                            .foregroundStyle(Theme.secondaryText)
+                            .lineLimit(2)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .surfaceCard()
+
+                HStack(spacing: Theme.spacing) {
+                    Image(systemName: "checkmark.circle")
+                        .foregroundStyle(Theme.brand)
+                    Text("参与讨论")
+                        .font(Theme.sectionTitle)
+                    Spacer(minLength: 0)
+                    Toggle("参与讨论", isOn: Binding<Bool>(
+                        get: { member.isEnabled },
+                        set: { newValue in applyEnabled(newValue) }
+                    ))
+                    .labelsHidden()
+                }
+                .surfaceCard()
 
                 MemberPresetSectionView(member: member) { copy in
                     Task { try? await container.memberRepository.save(copy) }
                 }
             }
-            .padding()
+            .padding(Theme.spacing)
+            .readableWidth()
         }
         .navigationTitle(member.shortName)
         .toolbar {
