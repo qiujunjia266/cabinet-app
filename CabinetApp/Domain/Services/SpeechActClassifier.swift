@@ -72,13 +72,13 @@ enum SpeechActClassifier {
 
     /// 实质结论变化措辞；「结论不翻转 / 不推翻」等否定措辞不在此列，另由 conclusionChangeDirection 单独判定
     private static let conclusionUpdateMarkers: [String] = [
-        "结论必须修正", "结论不是修正", "结论不是微调",
-        "结论不是预测翻转", "更新判断", "切换为", "自动作废", "基准作废",
+        "结论必须修正", "更新判断", "切换为", "自动作废", "基准作废",
         "权重翻转", "升格为", "降格为", "降级为", "作废", "修正为", "翻转", "推翻"
     ]
 
     private static let noFlipMarkers: [String] = [
-        "结论不翻转", "不翻转", "不推翻", "不是推翻", "不会翻转", "并非翻转", "不作推翻"
+        "结论不翻转", "不翻转", "不推翻", "不是推翻", "不会翻转", "并非翻转", "不作推翻",
+        "而非推翻", "而非翻转", "属强化而非"
     ]
 
     private static let flipMarkers: [String] = [
@@ -87,15 +87,38 @@ enum SpeechActClassifier {
 
     private static let conditionalUpdateMarkers: [String] = [
         "降级为", "降格为", "升格为", "切换为", "更新判断", "修正为",
-        "结论不是修正", "结论不是微调", "结论不是预测翻转", "翻转", "推翻"
+        "翻转", "推翻"
     ]
 
+    /// 无条件实质翻转断言：用于「结论不翻转」声明中甄别真正推翻基准的例外
+    private static let strictFlipMarkers: [String] = [
+        "结论必须修正", "权重翻转", "基准作废"
+    ]
+
+    /// 条件从句与结果连接词：剔除「若……则……」类证伪线，避免条件性假设计为实质结论变化
+    private static let conditionalClauseMarkers: [String] = [
+        "若", "如果", "一旦", "假设", "除非", "届时", "前提失效后"
+    ]
+    private static let conditionalConsequentMarkers: [String] = [
+        "则", "就", "即", "应", "需", "必须", "——"
+    ]
+
+    /// 只认明确的可检验判据措辞，避免「观察仓」「仅观察」被误算为可检验依据
     private static let evidenceMarkers: [String] = [
-        "可检验", "判据", "检验依据", "回测", "领先指标", "追踪", "监控", "比较", "观察"
+        "可检验依据", "检验依据", "可检验", "判据", "回测", "领先指标", "证伪线", "观测时点", "检验标准"
     ]
 
     private static let riskMarkers: [String] = [
         "最担心", "反面情形", "最怕", "最坏情形"
+    ]
+
+    /// 转述他人列出的反面情形，不是本人自述风险
+    private static let otherRiskMarkers: [String] = [
+        "你自己列出", "你自列", "你列出的", "对方列出", "其自列", "所说的反面情形", "反面情形——「"
+    ]
+
+    private static let selfRiskMarkers: [String] = [
+        "我担心", "我最怕", "我最大的担忧"
     ]
 
     private static let responseClaimMarkers: [String] = [
@@ -135,7 +158,7 @@ enum SpeechActClassifier {
         )
 
         let evidence = extractSentences(content, markers: evidenceMarkers, limit: 3)
-        let risks = extractSentences(content, markers: riskMarkers, limit: 2)
+        let risks = selfRiskSentences(content)
         let referenced = referencedTurns(in: content, allTurns: allTurns)
 
         // 初轮独立分析不存在「相对他人前提的结论变化」：即使文本含「切换为 / 修正为」等词，
@@ -160,8 +183,11 @@ enum SpeechActClassifier {
         let strongChallenge = strongChallengeMarkers.contains { content.contains($0) }
             || (echoOnly == false && headChallengeMarkers.contains { lead.contains($0) })
         let headHasResponseMarker = headResponseMarkers.contains { head.contains($0) }
-        let contentHasStrongResponseMarker = strongResponseMarkers.contains { content.contains($0) }
-        let strongResponse = headHasResponseMarker || contentHasStrongResponseMarker
+        // 只看开头 60 字窗口：正文转述「承认 / 澄清 / 接受」不代表本条发言是回应，
+        // 避免纯质询因提到对方「承认」而被误标 .mixed。
+        let responseHead = prefix(content, 60)
+        let strongResponse = headHasResponseMarker
+            || strongResponseMarkers.contains { responseHead.contains($0) }
 
         let intent: SpeechIntent
         if strongChallenge && strongResponse {
@@ -224,7 +250,7 @@ enum SpeechActClassifier {
         let claimSentences = sentences.filter { sentence in
             responseClaimMarkers.contains { sentence.contains($0) }
         }.joined(separator: " ")
-        let isResponseContext = headHasResponseMarker || contentHasStrongResponseMarker || turn.kind == .response
+        let isResponseContext = strongResponse || turn.kind == .response
         let addressedWindow = prefix(content, 200) + " " + claimSentences
         var addressed = isResponseContext
             ? memberIDs(matching: addressedWindow, nameByID: nameByID, excluding: turn.memberID)
@@ -326,25 +352,149 @@ enum SpeechActClassifier {
         return result
     }
 
-    /// 判定结论变化方向：先剔除「不翻转 / 不推翻」否定措辞，再判断是否出现实质修正或翻转
+    /// 判定结论变化方向：先剔除条件从句（证伪线/触发条件），再在剩余断言句中判定实质修正或翻转。
+    /// 明确声明「结论不翻转」时，除非存在不含「不翻转」且非条件的强翻转断言，否则一律不计入结论变化。
     private static func conclusionChangeDirection(in content: String) -> ConclusionChangeDirection {
-        var cleaned = content
-        for marker in noFlipMarkers {
-            cleaned = cleaned.replacingOccurrences(of: marker, with: "")
+        let clauses = content.components(separatedBy: CharacterSet(charactersIn: "。；\n"))
+        let assertiveClauses: [String] = clauses.compactMap { raw in
+            let clause = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !clause.isEmpty else { return nil }
+            let isConditional = conditionalClauseMarkers.contains { clause.contains($0) }
+                && conditionalConsequentMarkers.contains { clause.contains($0) }
+            guard !isConditional else { return nil }
+            var cleaned = clause
+            for marker in noFlipMarkers {
+                cleaned = cleaned.replacingOccurrences(of: marker, with: "")
+            }
+            return cleaned
         }
-        let hasSubstantive = (flipMarkers + conditionalUpdateMarkers).contains { cleaned.contains($0) }
-        if !hasSubstantive {
-            return noFlipMarkers.contains { content.contains($0) } ? .noFlip : .none
+
+        let explicitNoFlip = content.contains("结论不翻转")
+            || content.contains("结论：不翻转")
+            || content.contains("结论声明：结论不翻转")
+        let hasStrictFlipAssertion = assertiveClauses.contains { clause in
+            !clause.contains("不翻转") && strictFlipMarkers.contains { clause.contains($0) }
         }
-        if flipMarkers.contains(where: { cleaned.contains($0) }) { return .flip }
-        if conditionalUpdateMarkers.contains(where: { cleaned.contains($0) }) { return .conditional }
+        if explicitNoFlip && !hasStrictFlipAssertion {
+            return .noFlip
+        }
+        if assertiveClauses.contains(where: { clause in flipMarkers.contains { clause.contains($0) } }) {
+            return .flip
+        }
+        if assertiveClauses.contains(where: { clause in conditionalUpdateMarkers.contains { clause.contains($0) } }) {
+            return .conditional
+        }
+        if noFlipMarkers.contains(where: { content.contains($0) }) {
+            return .noFlip
+        }
         return .none
     }
 
+    /// 标题与正文分离：先去 `**`、按空行分段，把纯标题段与其紧随的正文段用「：」合并后再切句，
+    /// 过滤过短或纯标题片段，避免「③最担心的反面情形」「可检验依据：」被当成证据/风险正文。
+    private static func blockSentences(of text: String) -> [String] {
+        let cleaned = text.replacingOccurrences(of: "**", with: "")
+        var paragraphs: [String] = []
+        var buffer: [String] = []
+        for line in cleaned.components(separatedBy: "\n") {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                if !buffer.isEmpty {
+                    paragraphs.append(buffer.joined(separator: "\n"))
+                    buffer.removeAll()
+                }
+            } else {
+                buffer.append(trimmed)
+            }
+        }
+        if !buffer.isEmpty { paragraphs.append(buffer.joined(separator: "\n")) }
+
+        var merged: [String] = []
+        var index = 0
+        while index < paragraphs.count {
+            let paragraph = paragraphs[index]
+            if isPureHeading(paragraph), index + 1 < paragraphs.count {
+                let heading = paragraph.trimmingCharacters(in: CharacterSet(charactersIn: "：: \n"))
+                merged.append(heading + "：" + paragraphs[index + 1])
+                index += 2
+            } else {
+                merged.append(paragraph)
+                index += 1
+            }
+        }
+
+        var result: [String] = []
+        for block in merged {
+            for raw in block.components(separatedBy: CharacterSet(charactersIn: "。！？；\n")) {
+                let sentence = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                    .trimmingCharacters(in: CharacterSet(charactersIn: "-·• "))
+                guard sentence.count >= 8, !isPureHeading(sentence) else { continue }
+                result.append(sentence)
+            }
+        }
+        return result
+    }
+
+    private static func isPureHeading(_ text: String) -> Bool {
+        var s = text.replacingOccurrences(of: "**", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        s = s.trimmingCharacters(in: CharacterSet(charactersIn: "-·• "))
+        guard !s.isEmpty else { return false }
+        // 仅以「：」结尾（如「可检验依据：」「**替代判断**：」）
+        if s.hasSuffix("：") || s.hasSuffix(":") { return true }
+        // 仅 ①②③ 编号 + 标题词（如「③最担心的反面情形」「②最关键推理依据」）
+        s = s.trimmingCharacters(in: CharacterSet(charactersIn: "①②③④⑤⑥⑦⑧⑨⑩"))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard s.count <= 22, !s.contains("。"), !s.contains("，"), !s.contains("、") else { return false }
+        let headingWords = [
+            "核心判断", "推理依据", "入局方法", "反面情形", "最担心", "可检验依据",
+            "替代判断", "结论声明", "修正声明", "质询", "回应", "风险", "检验线",
+            "权重翻转线", "框架维持线", "死因排序", "最可行类型", "入局方式不变"
+        ]
+        return headingWords.contains { s.contains($0) }
+    }
+
+    /// 合并标题后，风险句若以「③最担心的反面情形：」等章节标题起首，剥掉标题只留业务正文
+    private static func stripLeadingRiskHeading(_ sentence: String) -> String {
+        guard let colon = sentence.firstIndex(of: "：") else { return sentence }
+        let head = String(sentence[..<colon])
+        let normalized = String(head.trimmingCharacters(in: CharacterSet(charactersIn: "①②③④⑤⑥⑦⑧⑨⑩"))
+            .trimmingCharacters(in: .whitespacesAndNewlines))
+        let riskHeadings = ["最担心的反面情形", "最担心", "反面情形", "最怕", "最坏情形"]
+        guard riskHeadings.contains(where: { normalized == $0 || normalized.hasSuffix($0) }) else {
+            return sentence
+        }
+        let body = String(sentence[sentence.index(after: colon)...])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return body.isEmpty ? sentence : body
+    }
+
+    /// 只从本人自述风险段抽取：优先「③最担心」之后的段落，或同句含「我担心/我最怕/我最大的担忧」；
+    /// 排除转述他人列出的反面情形，避免把质询里引用的对方风险误归属给质询者。
+    private static func selfRiskSentences(_ content: String) -> [String] {
+        let cleaned = content.replacingOccurrences(of: "**", with: "")
+        var candidates: [String] = []
+        if let start = cleaned.range(of: "③最担心") {
+            let tail = String(cleaned[start.upperBound...])
+            candidates.append(contentsOf: blockSentences(of: tail))
+        }
+        candidates.append(contentsOf: blockSentences(of: cleaned).filter { sentence in
+            selfRiskMarkers.contains { sentence.contains($0) }
+        })
+        var result: [String] = []
+        for raw in candidates {
+            guard !otherRiskMarkers.contains(where: { raw.contains($0) }),
+                  riskMarkers.contains(where: { raw.contains($0) }) else { continue }
+            let sentence = stripLeadingRiskHeading(raw)
+            let trimmed = prefix(sentence, limit: 130)
+            if !result.contains(trimmed) { result.append(trimmed) }
+            if result.count >= 2 { break }
+        }
+        return result
+    }
+
     private static func sentences(of text: String) -> [String] {
-        text.components(separatedBy: CharacterSet(charactersIn: "。\n"))
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
+        blockSentences(of: text)
     }
 
     private static func extractSentences(_ text: String, markers: [String], limit: Int) -> [String] {

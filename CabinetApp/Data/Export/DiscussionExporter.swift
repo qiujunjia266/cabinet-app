@@ -341,27 +341,43 @@ enum DiscussionExporter {
         items.isEmpty ? ["（无）"] : items.map { "- \($0)" }
     }
 
-    /// 导出时校准分歧详情中的时效断言：若被指「尚未正面回应」的质疑实际已有成功回应，
-    /// 不再输出过时指控，避免与质疑闭环账本自相矛盾。
+    /// 导出时脱敏并校准分歧详情：剥离内部识别术语；若被指「尚未正面回应」的质疑实际已有
+    /// 被质疑者本人的成功回应，不再输出过时指控，避免与质疑闭环账本自相矛盾。
     private static func sanitizedDetail(_ detail: String, turns: [Turn]) -> String {
-        guard detail.contains("尚未正面回应") else { return detail }
+        var cleaned = detail
+        let jargonPatterns = [
+            "本地确定性识别：[^。；]*",
+            "核心句相似度\\s*[0-9.]+",
+            "发起质询/回应"
+        ]
+        for pattern in jargonPatterns {
+            cleaned = cleaned.replacingOccurrences(of: pattern, with: "", options: .regularExpression)
+        }
+        cleaned = cleaned.replacingOccurrences(of: "（）", with: "")
+            .replacingOccurrences(of: "。。", with: "。")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard cleaned.contains("尚未正面回应") else { return cleaned }
         let pattern = "[^。；]*尚未正面回应\\s*\\[?T?([0-9A-Fa-f]{5,6})\\]?[^。；]*"
         guard let regex = try? NSRegularExpression(pattern: pattern),
-              let match = regex.firstMatch(in: detail, range: NSRange(detail.startIndex..<detail.endIndex, in: detail)),
-              let group = Range(match.range(at: 1), in: detail),
-              let range = Range(match.range, in: detail) else { return detail }
-        let shortID = String(detail[group]).uppercased()
+              let match = regex.firstMatch(in: cleaned, range: NSRange(cleaned.startIndex..<cleaned.endIndex, in: cleaned)),
+              let group = Range(match.range(at: 1), in: cleaned),
+              let range = Range(match.range, in: cleaned) else { return cleaned }
+        let shortID = String(cleaned[group]).uppercased()
         guard let challenged = turns.first(where: { DateFormatting.shortID($0.id).uppercased() == shortID }) else {
-            return detail
+            return cleaned
         }
         let hasResponse = turns.contains { turn in
-            turn.status == .succeeded
-                && turn.startedAt >= challenged.startedAt
-                && (turn.citedTurnIDs.contains(challenged.id)
-                    || (turn.targetMemberID == challenged.memberID && turn.kind == .response))
+            guard turn.status == .succeeded, turn.startedAt >= challenged.startedAt else { return false }
+            // 回应者须属于被质疑者范围；第三方纯引用不得抹除未闭环指控
+            let isDirectResponder = turn.memberID == challenged.memberID
+                || turn.targetMemberID == challenged.memberID
+            let isThirdPartyPureCitation = !isDirectResponder
+                && turn.memberID != challenged.memberID
+                && turn.targetMemberID != challenged.memberID
+            return isDirectResponder
+                || (turn.citedTurnIDs.contains(challenged.id) && !isThirdPartyPureCitation)
         }
-        guard hasResponse else { return detail }
-        var cleaned = detail
+        guard hasResponse else { return cleaned }
         cleaned.replaceSubrange(range, with: "（相关质疑已在本场后续发言中正面回应，详见质疑闭环账本）")
         return cleaned.replacingOccurrences(of: "。。", with: "。")
     }

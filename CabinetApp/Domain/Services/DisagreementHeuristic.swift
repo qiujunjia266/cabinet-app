@@ -2,6 +2,44 @@ import Foundation
 
 /// 主持人 JSON 解析失败或漏报点名时的本地确定性兜底（无网络、可复现）。
 enum DisagreementHeuristic {
+    /// 规范主轴：平台 / 连接侧
+    static let platformAxisTerms: [String] = [
+        "平台型资产", "平台资产", "平台层", "平台租值", "数据飞轮", "网络效应", "压舱石", "观察仓"
+    ]
+    /// 规范主轴：垂直 / 实现侧
+    static let verticalAxisTerms: [String] = [
+        "垂直", "实现类", "垂直应用", "按结果付费", "pay-per-result", "NRR>120%", "主仓", "结果交付"
+    ]
+
+    /// 规范对立主轴词表：同一规范主轴 + 同一对立成员对视为重复登记
+    private static let canonicalAxes: [String: [String]] = [
+        "platform-vs-vertical": [
+            "平台型资产", "平台资产", "平台层", "平台租值", "数据飞轮", "网络效应",
+            "垂直", "实现类", "按结果付费", "pay-per-result", "压舱石", "观察仓", "主仓"
+        ],
+        "cost-threshold-vs-timing": [
+            "1/10", "触发线", "成本轴", "年降", "建仓时点", "临界点等待"
+        ],
+        "policy-industry-direction": [
+            "国家政策", "国家战略", "银发经济", "硬科技", "低空经济", "具身智能", "人工智能+"
+        ]
+    ]
+
+    static func axisIDs(_ text: String) -> Set<String> {
+        var ids: Set<String> = []
+        for (axis, terms) in canonicalAxes where terms.contains(where: { text.contains($0) }) {
+            ids.insert(axis)
+        }
+        return ids
+    }
+
+    /// 是否明确站上平台 / 实现主轴的一端（用于区分主轴对立立场与一般性行业共识）
+    static func isAxisAnchored(_ text: String) -> Bool {
+        let platformHits = platformAxisTerms.filter { text.contains($0) }.count
+        let verticalHits = verticalAxisTerms.filter { text.contains($0) }.count
+        return max(platformHits, verticalHits) >= 2
+    }
+
     static func fallbackDirection(
         sessionID: UUID,
         round: Int,
@@ -31,42 +69,48 @@ enum DisagreementHeuristic {
             return HostDirection(disagreements: [], summons: [], converged: true, hostNote: "R\(round) 可用观点不足，提前收敛。")
         }
 
-        // 只认真实发生的「质询 → 被质疑者」互动，禁止拿全文 Jaccard 最低的两条发言制造伪分歧：
-        // 旧实现会拿「回应 [T14C7B5]」与「初轮核心判断」拼成「文本相似度 0.01」的假分歧（R6/R7 BUG）。
+        // 只认真实发起的质询（.challenge）与相邻轮次被质疑者的立场回应；
+        // 左翼若开头/前 60 字含「正面回应 / 承认 / 澄清」，属于承认或收敛，不构成新分歧。
+        // 在确有立场对立的候选中，取语义差异最明显的一对，禁止拿相似度最低的任意两条发言制造伪分歧。
+        let concessionMarkers = ["正面回应", "承认", "澄清"]
         var bestPair: (Member, Member, Turn, Turn, Double)?
-        for turn in successful where turn.roundIndex > 0
-                && (turn.kind == .challenge || turn.kind == .response)
-                && canSummon(memberByID[turn.memberID] ?? host, host: host, allowHostSelfSummon: allowHostSelfSummon) {
-            guard let targetID = turn.targetMemberID,
+        for turn in successful where turn.roundIndex > 0 && turn.kind == .challenge {
+            let head = prefix(turn.content, 60)
+            guard !concessionMarkers.contains(where: { head.contains($0) }),
+                  canSummon(memberByID[turn.memberID] ?? host, host: host, allowHostSelfSummon: allowHostSelfSummon),
+                  let targetID = turn.targetMemberID,
                   let right = memberByID[targetID],
                   canSummon(right, host: host, allowHostSelfSummon: allowHostSelfSummon),
                   right.id != turn.memberID,
                   let left = memberByID[turn.memberID],
-                  let rightTurn = byMember[right.id]?.last else { continue }
-            let similarity = jaccard(firstSentence(turn.content), firstSentence(rightTurn.content))
-            if bestPair == nil || similarity < bestPair!.4 {
-                bestPair = (left, right, turn, rightTurn, similarity)
+                  let rightTurn = byMember[right.id]?.last(where: { $0.roundIndex <= turn.roundIndex + 1 }) else { continue }
+            let leftClaim = claimOf(turn.content)
+            let rightClaim = claimOf(rightTurn.content)
+            guard hasStanceOpposition(leftClaim, rightClaim) else { continue }
+            let difference = 1.0 - similarity(leftClaim, rightClaim)
+            if bestPair == nil || difference > bestPair!.4 {
+                bestPair = (left, right, turn, rightTurn, difference)
             }
         }
 
-        guard let (left, right, leftTurn, rightTurn, similarity) = bestPair else {
+        guard let (left, right, leftTurn, rightTurn, _) = bestPair else {
             return HostDirection(
                 disagreements: [], summons: [], converged: true,
                 hostNote: "R\(round) 主持人输出未能解析；当前发言尚未形成可核验的双向交锋，暂不新增分歧，待后续轮次继续。"
             )
         }
 
+        let leftClaim = claimOf(leftTurn.content)
+        let rightClaim = claimOf(rightTurn.content)
         let positions = [
-            DisagreementPosition(memberID: left.id, memberName: left.name, stance: excerpt(firstSentence(leftTurn.content), limit: 90)),
-            DisagreementPosition(memberID: right.id, memberName: right.name, stance: excerpt(firstSentence(rightTurn.content), limit: 90))
+            DisagreementPosition(memberID: left.id, memberName: left.name, stance: excerpt(leftClaim, limit: 90)),
+            DisagreementPosition(memberID: right.id, memberName: right.name, stance: excerpt(rightClaim, limit: 90))
         ]
         let summary = "\(left.shortName) 与 \(right.shortName) 关于「\(disagreementTitle(in: leftTurn.content) ?? "前提与适用边界")」的交锋"
         let draft = DisagreementDraft(
             title: summary,
-            detail: "本地确定性识别：由 \(left.shortName) 在 R\(leftTurn.roundIndex) 发起质询/回应，"
-                + "\(right.shortName) 代表作出的立场回应（核心句相似度 \(String(format: "%.2f", similarity))）。"
-                + "\(left.shortName)：\(excerpt(firstSentence(leftTurn.content), limit: 80))；"
-                + "\(right.shortName)：\(excerpt(firstSentence(rightTurn.content), limit: 80))。",
+            detail: "\(left.shortName) 质询 \(right.shortName)：\(excerpt(leftClaim, limit: 100))；"
+                + "\(right.shortName) 立场：\(excerpt(rightClaim, limit: 100))。",
             positions: positions,
             relatedTurnIDs: [leftTurn.id, rightTurn.id],
             severity: .medium
@@ -87,7 +131,7 @@ enum DisagreementHeuristic {
             maxSummons: maxSummons,
             allowHostSelfSummon: allowHostSelfSummon
         )
-        let note = "R\(round) 主持人输出未能解析，已启用本地确定性分歧识别；"
+        let note = "R\(round) 主持人输出未能解析；"
             + "基于真实质询关系安排 \(left.shortName) ↔ \(right.shortName) 交叉质询（闭环以实际发言为准）。"
         return HostDirection(
             disagreements: [draft],
@@ -157,13 +201,34 @@ enum DisagreementHeuristic {
         return nil
     }
 
-    private static func firstSentence(_ text: String) -> String {
+    /// 发言中的核心断言句（去 Markdown 与编号标题，用于纯业务语言的分歧详情）
+    private static func claimOf(_ text: String) -> String {
         let cleaned = text.replacingOccurrences(of: "**", with: "")
             .replacingOccurrences(of: "\n", with: " ")
-        if let range = cleaned.range(of: "。") {
-            return String(cleaned[..<range.upperBound])
-        }
-        return cleaned
+        let core = cleaned.components(separatedBy: "②").first ?? cleaned
+        let sentence = core.components(separatedBy: CharacterSet(charactersIn: "。；")).first ?? core
+        let trimmed = sentence.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? cleaned.trimmingCharacters(in: .whitespacesAndNewlines) : trimmed
+    }
+
+    private static func prefix(_ text: String, _ count: Int) -> String {
+        String(text.prefix(count))
+    }
+
+    /// 仅当双方确有立场对立（规范主轴两端相反，或一方肯定/一方否定）时才认定分歧
+    private static func hasStanceOpposition(_ left: String, _ right: String) -> Bool {
+        let leftPlatform = platformAxisTerms.contains { left.contains($0) }
+        let leftVertical = verticalAxisTerms.contains { left.contains($0) }
+        let rightPlatform = platformAxisTerms.contains { right.contains($0) }
+        let rightVertical = verticalAxisTerms.contains { right.contains($0) }
+        if (leftPlatform && rightVertical) || (leftVertical && rightPlatform) { return true }
+        let oppositionMarkers = [
+            "不配重仓", "仅观察", "观察仓", "不要碰", "证伪", "不成立",
+            "反对", "越界", "相悖", "分歧", "伪蓝海", "主仓"
+        ]
+        let leftNegative = oppositionMarkers.contains { left.contains($0) }
+        let rightNegative = oppositionMarkers.contains { right.contains($0) }
+        return leftNegative != rightNegative
     }
 
     private static func disagreementTitle(in text: String) -> String? {
@@ -211,30 +276,68 @@ enum DisagreementHeuristic {
         jaccard(left, right)
     }
 
-    /// 判断两条结论/分歧文案是否属于同一讨论主轴（结合字面相似度与概念簇重叠）
+    /// 核心判断之间的字面相似度（共识聚类用，先各自截取核心判断段再比较）
+    static func claimSimilarity(_ left: String, _ right: String) -> Double {
+        similarity(left, right)
+    }
+
+    /// 主题簇重合数：用于判断不同成员是否共同指向相同行业/入局方向
+    private static let topicClusters: [[String]] = [
+        ["AI应用", "AI产业链", "人工智能+", "AI+", "AI应用层", "AI应用落地", "AI垂直", "AI赋能", "AI算力", "垂直AI", "AI"],
+        ["银发经济", "老龄化", "适老化", "养老", "健康寿命"],
+        ["硬科技", "半导体", "工业软件", "储能", "电网", "低空经济", "具身智能"],
+        ["轻资产", "不追风口", "小仓位", "单点验证"],
+        ["政策确定性", "国家战略", "国家政策"]
+    ]
+
+    static func topicOverlap(_ left: String, _ right: String) -> Int {
+        var shared = 0
+        for cluster in topicClusters {
+            let leftHits = cluster.filter { left.contains($0) }
+            let rightHits = cluster.filter { right.contains($0) }
+            shared += Set(leftHits).intersection(Set(rightHits)).count
+        }
+        return shared
+    }
+
+    /// 判断两条结论/分歧文案是否属于同一讨论主轴（字面相似度、概念簇重叠与规范主轴任一命中）
     static func isSameAxis(_ left: String, _ right: String) -> Bool {
         let a = similarity(left, right)
         let shared = conceptSignature(left).intersection(conceptSignature(right)).count
-        return a >= 0.48 || (shared >= 2 && a >= 0.26)
+        return a >= 0.48
+            || (shared >= 2 && a >= 0.26)
+            || !axisIDs(left).intersection(axisIDs(right)).isEmpty
     }
 
     /// 判断新分歧草稿是否与既有分歧语义重复，替代「标题|详情」精确字符串去重
     static func isDuplicate(_ draft: DisagreementDraft, among existing: [Disagreement]) -> Bool {
-        isDuplicate(title: draft.title, detail: draft.detail, among: existing)
+        isDuplicate(
+            title: draft.title,
+            detail: draft.detail,
+            memberIDs: Set(draft.positions.map { $0.memberID }),
+            among: existing
+        )
     }
 
     static func isDuplicate(_ item: Disagreement, among existing: [Disagreement]) -> Bool {
-        isDuplicate(title: item.title, detail: item.detail, among: existing)
+        isDuplicate(
+            title: item.title,
+            detail: item.detail,
+            memberIDs: Set(item.positions.map { $0.memberID }),
+            among: existing
+        )
     }
 
     /// 同一讨论主轴的概念簇：中文改写后字面 Jaccard 往往很低（如「哑铃型分层」vs「长尾幂律增厚带」），
-    /// 仅靠 0.62 的字面阈值会放过 4~5 条同主轴分歧；结合概念簇重叠做语义去重。
+    /// 仅靠字面阈值会放过同主轴分歧；结合规范主轴、概念簇与对立成员对做语义去重。
     private static let conceptClusters: [[String]] = [
         ["BEC", "垄断", "寡头", "双寡头", "集中", "窄带", "分发租", "注意力租", "租金", "收租"],
         ["个体杠杆", "长尾", "哑铃", "创作者", "个体所有者", "特殊知识", "幂律", "增厚带", "自有受众"],
         ["确定性", "安全感", "场景", "点线面体", "生存战", "确定性溢价", "情绪价值"],
         ["制度", "组织", "韧性", "淘汰赛", "熵减", "人治"],
         ["肥尾", "杠铃", "反脆弱", "黑天鹅", "尾部"],
+        platformAxisTerms,
+        verticalAxisTerms,
         ["实现", "连接", "ARR", "范式转换", "推理成本", "成本-能力"],
         ["现金流", "出清", "分化", "资本纪律", "债务周期"]
     ]
@@ -247,12 +350,26 @@ enum DisagreementHeuristic {
         return result
     }
 
-    private static func isDuplicate(title: String, detail: String, among existing: [Disagreement]) -> Bool {
+    private static func isDuplicate(
+        title: String,
+        detail: String,
+        memberIDs: Set<UUID>,
+        among existing: [Disagreement]
+    ) -> Bool {
         let combined = title + " " + detail
         let newConcepts = conceptSignature(combined)
         let newTitleConcepts = conceptSignature(title)
+        let newAxis = axisIDs(combined)
+        let newPair = memberIDs
         return existing.contains { item in
             let existingCombined = item.title + " " + item.detail
+            let oldText = existingCombined
+            let oldPair = Set(item.positions.map { $0.memberID })
+            // 同一规范主轴 + 同一对立成员对：不同轮次换措辞重复登记同一分歧
+            if !newPair.isEmpty && !oldPair.isEmpty,
+               (!newAxis.intersection(axisIDs(oldText)).isEmpty && !newPair.intersection(oldPair).isEmpty) {
+                return true
+            }
             let titleSimilarity = similarity(title, item.title)
             let detailSimilarity = similarity(combined, existingCombined)
             let existingConcepts = conceptSignature(existingCombined)

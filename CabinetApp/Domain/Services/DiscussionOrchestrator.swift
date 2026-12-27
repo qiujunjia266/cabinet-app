@@ -482,6 +482,7 @@ actor DiscussionOrchestrator {
             providers: providers,
             config: config,
             priorResult: nil,
+            updateSinceRound: 0,
             box: box
         )
         if let snapshot = try? await sessionRepository.fetch(id: sessionID) {
@@ -532,6 +533,7 @@ actor DiscussionOrchestrator {
         providers: [ProviderConfig],
         config: DiscussionConfig,
         priorResult: StructuredResult?,
+        updateSinceRound: Int,
         box: StreamBox
     ) async throws -> StructuredResult {
         try await waitIfPaused(sessionID: sessionID)
@@ -540,8 +542,14 @@ actor DiscussionOrchestrator {
 
         let summaryBudget = min(config.transcriptCharBudget, 10_000)
         let priorConclusion = Self.formatPriorConclusion(priorResult)
+        let substantiveUpdates = state.turns.filter { turn in
+            turn.status == .succeeded && turn.roundIndex >= updateSinceRound
+                && (state.speechActs[turn.id]?.conclusionChangeDirection == .flip
+                    || state.speechActs[turn.id]?.conclusionChangeDirection == .conditional)
+        }.count
         let closureStats = "已闭环 \(state.resolvedChallenges.count) 条、未闭环 \(state.pendingChallenges.count) 条；"
-            + "已识别分歧 \(state.disagreements.count) 项、完成交叉质询 \(state.debatedDisagreementIDs.count) 项"
+            + "已识别分歧 \(state.disagreements.count) 项、完成交叉质询 \(state.debatedDisagreementIDs.count) 项；"
+            + "自 R\(updateSinceRound) 起实质结论变化 \(substantiveUpdates) 条（仅计无条件翻转与条件性修正，不含「结论不翻转」与条件性证伪线）"
         let disagreementsText = state.disagreements.isEmpty
             ? "（本场未识别到明确分歧）"
             : state.disagreements.map { "- 【\($0.severity.rawValue)】\($0.title)：\($0.detail)" }.joined(separator: "\n")
@@ -627,6 +635,7 @@ actor DiscussionOrchestrator {
             debatedDisagreementIDs: state.debatedDisagreementIDs,
             participants: participants,
             priorResult: priorResult,
+            updateSinceRound: updateSinceRound,
             rawText: lastRawText
         )
         box.yield(.summaryParsed(finalResult))
@@ -1435,6 +1444,7 @@ actor DiscussionOrchestrator {
             providers: providers,
             config: config,
             priorResult: snapshot.result,
+            updateSinceRound: startRound,
             box: box
         )
 
@@ -2622,9 +2632,17 @@ actor DiscussionOrchestrator {
         \(transcript)
 
         必须逐项对照上一版给出：维持（附依据）/ 修正或翻转（附触发 [T短ID] 与成员）/ 新增 / 删除；
-        未闭环质疑按主题聚合成最多 2 条，并写明已闭环与未闭环数量；『结论不翻转』不计入结论变化。
+        未闭环质疑按主题聚合成最多 2 条，并写明已闭环与未闭环数量；
+        结论变化仅统计「结论必须修正 / 权重翻转 / 基准作废」等无条件断言与条件性修正；『结论不翻转』及条件性证伪线不计入结论变化。
         请严格按系统提示中的 5 项 JSON Schema 输出。
         """
+    }
+
+    /// 取「②」之前的核心判断段（去 Markdown，最多 160 字），避免长推理正文稀释主题聚类
+    nonisolated private static func coreJudgement(of content: String) -> String {
+        let cleaned = content.replacingOccurrences(of: "**", with: "")
+        let beforeSecond = cleaned.components(separatedBy: "②").first ?? cleaned
+        return String(beforeSecond.trimmingCharacters(in: .whitespacesAndNewlines).prefix(160))
     }
 
     /// 所有模型尝试均失败或解析为空时的本地确定性汇总：严格按「识别出的言语行为」分类，不把单方初轮判断冒充共识，
@@ -2640,6 +2658,7 @@ actor DiscussionOrchestrator {
         debatedDisagreementIDs: Set<UUID>,
         participants: [Member],
         priorResult: StructuredResult?,
+        updateSinceRound: Int,
         rawText: String
     ) -> StructuredResult {
         let succeeded = turns.filter {
@@ -2647,28 +2666,71 @@ actor DiscussionOrchestrator {
         }
         let initial = succeeded.filter { $0.roundIndex == 0 }
         let totalChallenges = unresolvedChallenges.count + resolvedChallenges.count
-        let updateCount = succeeded.filter { speechActs[$0.id]?.declaresConclusionUpdate == true }.count
+        // 仅统计本轮口径内的实质结论变化（无条件翻转 / 条件性修正），且结论文案中的 N 与本值严格相等
+        let updateCount = succeeded.filter { turn in
+            guard turn.roundIndex >= updateSinceRound else { return false }
+            let direction = speechActs[turn.id]?.conclusionChangeDirection
+            return direction == .flip || direction == .conditional
+        }.count
         let debatedCount = disagreements.filter { debatedDisagreementIDs.contains($0.id) }.count
 
-        // 共识：独立初轮的单方判断不构成共识，只有 ≥2 人立场高度相似才记为共同判断。
-        // 无共识时如实说明，绝不把「初轮代表性判断（非共识）」塞进「主要共识」栏。
-        var consensus: [String] = []
+        // 共识：按核心判断段的主题簇与字面相似度聚类；主轴两端对立立场保留为代表性立场，不当作共识归并。
+        // 无 ≥2 人支持时才如实输出「尚无共同判断」。
+        let initialCores = Dictionary(uniqueKeysWithValues: initial.map { ($0.id, coreJudgement(of: $0.content)) })
+        var consensusGroups: [[Turn]] = []
         var clustered: Set<UUID> = []
         var representative: [Turn] = []
-        for turn in initial where !clustered.contains(turn.id) {
-            let group = initial.filter { DisagreementHeuristic.similarity($0.content, turn.content) >= 0.35 }
+        for turn in initial {
+            let core = initialCores[turn.id] ?? coreJudgement(of: turn.content)
+            if DisagreementHeuristic.isAxisAnchored(core) {
+                clustered.insert(turn.id)
+                representative.append(turn)
+                continue
+            }
+            guard !clustered.contains(turn.id) else { continue }
+            let group = initial.filter { candidate in
+                guard !clustered.contains(candidate.id),
+                      let candidateCore = initialCores[candidate.id],
+                      !DisagreementHeuristic.isAxisAnchored(candidateCore) else { return false }
+                return DisagreementHeuristic.topicOverlap(core, candidateCore) >= 2
+                    || DisagreementHeuristic.claimSimilarity(core, candidateCore) >= 0.28
+            }
             group.forEach { clustered.insert($0.id) }
             if group.count >= 2 {
-                consensus.append("共同判断（\(group.map { $0.memberName }.joined(separator: "、"))）：\(cleanExcerpt(turn.content, limit: 120))")
+                consensusGroups.append(group)
             } else {
                 representative.append(turn)
             }
         }
-        if consensus.isEmpty {
-            consensus = initial.isEmpty
-                ? ["本场暂无可用发言，无法归纳共识。"]
-                : ["本场尚无 ≥2 位成员明确支持的共同判断（独立初轮判断不计入共识）；代表性立场见「推理依据」。"]
+        // 二次归并：非主轴对立的孤立初轮判断，若与既有主题方向共享至少 1 个主题簇则并入该组
+        var remainingRepresentative: [Turn] = []
+        for turn in representative {
+            let core = initialCores[turn.id] ?? coreJudgement(of: turn.content)
+            if !DisagreementHeuristic.isAxisAnchored(core),
+               let groupIndex = consensusGroups.firstIndex(where: { group in
+                   group.contains { member in
+                       let memberCore = initialCores[member.id] ?? coreJudgement(of: member.content)
+                       return DisagreementHeuristic.topicOverlap(core, memberCore) >= 1
+                   }
+               }) {
+                consensusGroups[groupIndex].append(turn)
+                clustered.insert(turn.id)
+            } else {
+                remainingRepresentative.append(turn)
+            }
         }
+        representative = remainingRepresentative
+        let consensus = consensusGroups.map { group -> String in
+            let roster = group.map { "\($0.memberName) [T\(DateFormatting.shortID($0.id))]" }
+                .joined(separator: "、")
+            let core = initialCores[group[0].id] ?? coreJudgement(of: group[0].content)
+            return "主题层面共同指向（\(roster)）：\(cleanExcerpt(core, limit: 120))（独立初轮判断不等于具体仓位共识）"
+        }
+        let consensusLines: [String] = consensus.isEmpty
+            ? (initial.isEmpty
+                ? ["本场暂无可用发言，无法归纳共识。"]
+                : ["本场尚无 ≥2 位成员明确支持的共同判断（独立初轮判断不计入共识）；代表性立场见「推理依据」。"])
+            : consensus
 
         // 关键分歧：未闭环质疑按主题聚合（最多 2 条），再列已识别分歧（概念簇语义去重，最多 3 条）
         var disagreementLines: [String] = []
@@ -2691,10 +2753,43 @@ actor DiscussionOrchestrator {
         }
         if disagreementLines.isEmpty { disagreementLines.append("本场未识别到明确分歧。") }
 
-        // 推理依据：代表性立场（非共识）+ 发言中真实出现的可检验判据，按完整句截断、清除 Markdown
+        // 推理依据：按规范主轴两端覆盖 + 可检验判据数量选取代表性立场，绝不以字数作为排序键
+        var representativePicks: [Turn] = []
+        var pickedIDs: Set<UUID> = []
+        func bestPick(from pool: [Turn], terms: [String], excluding picked: Set<UUID>) -> Turn? {
+            let indexed = pool.enumerated().filter { _, turn in
+                !picked.contains(turn.id)
+                    && terms.contains { term in
+                        turn.content.contains(term) || (initialCores[turn.id] ?? "").contains(term)
+                    }
+            }
+            return indexed.sorted { lhs, rhs in
+                let lhsEvidence = speechActs[lhs.element.id]?.evidencePoints.count ?? 0
+                let rhsEvidence = speechActs[rhs.element.id]?.evidencePoints.count ?? 0
+                return lhsEvidence == rhsEvidence ? lhs.offset < rhs.offset : lhsEvidence > rhsEvidence
+            }.first?.element
+        }
+        for terms in [DisagreementHeuristic.platformAxisTerms, DisagreementHeuristic.verticalAxisTerms] {
+            guard representativePicks.count < 2 else { break }
+            guard let pick = bestPick(from: representative, terms: terms, excluding: pickedIDs)
+                ?? bestPick(from: initial, terms: terms, excluding: pickedIDs) else { continue }
+            representativePicks.append(pick)
+            pickedIDs.insert(pick.id)
+        }
+        if representativePicks.count < 2 {
+            let fallbackPool = (representative + initial).enumerated().filter { !pickedIDs.contains($0.element.id) }
+            for entry in fallbackPool.sorted(by: { lhs, rhs in
+                let lhsEvidence = speechActs[lhs.element.id]?.evidencePoints.count ?? 0
+                let rhsEvidence = speechActs[rhs.element.id]?.evidencePoints.count ?? 0
+                return lhsEvidence == rhsEvidence ? lhs.offset < rhs.offset : lhsEvidence > rhsEvidence
+            }) where representativePicks.count < 2 {
+                representativePicks.append(entry.element)
+                pickedIDs.insert(entry.element.id)
+            }
+        }
         var basisLines: [String] = []
-        for turn in representative.sorted(by: { $0.content.count > $1.content.count }).prefix(2) {
-            basisLines.append("初轮代表性立场（非共识，\(turn.memberName)）：\(cleanExcerpt(turn.content, limit: 110))")
+        for turn in representativePicks {
+            basisLines.append("[T\(DateFormatting.shortID(turn.id))] 初轮代表性立场（非共识，\(turn.memberName)）：\(cleanExcerpt(turn.content, limit: 110))")
         }
         for turn in succeeded.reversed() {
             guard let act = speechActs[turn.id] else { continue }
@@ -2753,10 +2848,10 @@ actor DiscussionOrchestrator {
             var parts: [String] = ["【本地汇总口径】主持人汇总服务未返回可解析结论，以下结论基于 \(succeeded.count) 条成功发言的实质交锋："]
             if let axisTitle {
                 parts.append("核心争点是「\(axisTitle)」；")
-            } else if let firstConsensus = consensus.first {
+            } else if let firstConsensus = consensusLines.first {
                 parts.append("\(firstConsensus)；")
             }
-            if let firstBasis = basisLines.first(where: { $0.hasPrefix("初轮代表性立场") }) {
+            if let firstBasis = basisLines.first(where: { $0.contains("初轮代表性立场") }) {
                 parts.append("代表性立场：\(firstBasis)；")
             }
             parts.append("已交叉质询 \(debatedCount)/\(disagreements.count) 项分歧，"
@@ -2767,7 +2862,7 @@ actor DiscussionOrchestrator {
 
         let result = StructuredResult(
             finalConclusion: conclusion,
-            consensus: consensus,
+            consensus: consensusLines,
             keyDisagreements: disagreementLines,
             reasoningBasis: basisLines,
             risksAndOpenQuestions: riskLines,
