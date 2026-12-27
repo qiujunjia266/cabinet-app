@@ -14,15 +14,18 @@ enum StructuredResultParser {
         }
         let fenced = JSONRepair.fencedJSON(from: rawText)
         let balanced = JSONRepair.balancedBraceJSON(from: rawText)
-
-        let truncated = JSONRepair.closeTruncatedJSON(from: fenced ?? balanced ?? trimmed) ?? ""
+        // 主持人常在说明文字后直接跟一个被截断的 JSON 对象；先按全文补齐截断，再尝试围栏与平衡片段。
+        let truncatedFull = JSONRepair.closeTruncatedJSON(from: trimmed) ?? ""
+        let truncatedFenced = JSONRepair.closeTruncatedJSON(from: fenced ?? "") ?? ""
+        let truncated = JSONRepair.closeTruncatedJSON(from: balanced ?? "") ?? ""
         let candidates: [(ParseStrategy, String)] = [
             (.strictJSON, trimmed),
             (.fencedJSON, fenced ?? ""),
             (.balancedBraceJSON, balanced ?? ""),
-            (.repairedJSON, truncated.isEmpty
-                ? JSONRepair.repaired(balanced ?? fenced ?? trimmed)
-                : truncated)
+            (.repairedJSON, truncatedFull),
+            (.repairedJSON, truncatedFenced),
+            (.repairedJSON, truncated),
+            (.repairedJSON, JSONRepair.repaired(balanced ?? fenced ?? trimmed))
         ]
         for (strategy, candidate) in candidates {
             guard !candidate.isEmpty, let object = jsonObject(from: candidate),

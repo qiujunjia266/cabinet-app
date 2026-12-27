@@ -527,6 +527,7 @@ actor DiscussionOrchestrator {
     private func generateAndPersistSummary(
         sessionID: UUID,
         question: String,
+        followUpText: String = "",
         state: OrchestrationState,
         participants: [Member],
         host: Member,
@@ -540,7 +541,7 @@ actor DiscussionOrchestrator {
         box.yield(.phaseChanged(.summary))
         try? await writer.updatePhase(.summary, for: sessionID)
 
-        let summaryBudget = min(config.transcriptCharBudget, 10_000)
+        let summaryBudget = min(config.transcriptCharBudget, 8_000)
         let priorConclusion = Self.formatPriorConclusion(priorResult)
         let substantiveUpdates = state.turns.filter { turn in
             turn.status == .succeeded && turn.roundIndex >= updateSinceRound
@@ -561,24 +562,25 @@ actor DiscussionOrchestrator {
                 .map { "- \($0.name)" }.joined(separator: "\n")
 
         let hostProvider = Self.resolveProvider(for: host, providers: providers)
+        // 系统提示只放 Schema 与纪律，全部业务数据只在 userPrompt 出现一次，避免追问时重复堆叠上下文。
         let baseSystemPrompt = MemberPromptBuilder.hostSummaryPrompt(
-            question: question,
-            failedSummary: failedSummary,
-            unresolvedChallenges: unresolvedForPrompt,
-            priorConclusion: priorConclusion,
-            closureStats: closureStats
+            question: "",
+            failedSummary: "",
+            unresolvedChallenges: "",
+            priorConclusion: "",
+            closureStats: ""
         )
         let compactExtra = "\n\n重要：上一次输出未能解析或不完整。请直接输出简短、完整、可解析的 JSON 对象，5 项字段全部给出，每项最多 2 条、每条不超过 60 字，不要 Markdown 围栏或额外说明。"
-        let minimalExtra = "\n\n重要：这是最后一次尝试。请只输出一个最小但完整的 JSON 对象，5 项字段全部存在且非空，每项 1 条、每条不超过 45 字，不要围栏与解释。"
-        let attempts: [(budget: Int, systemPrompt: String, temperature: Double)] = [
-            (summaryBudget, baseSystemPrompt, 0.2),
-            (min(summaryBudget, 4_500), baseSystemPrompt + compactExtra, 0.1),
-            (min(summaryBudget, 1_800), baseSystemPrompt + minimalExtra, 0.0)
+        let attempts: [(budget: Int, systemPrompt: String, temperature: Double, maxTokens: Int)] = [
+            (summaryBudget, baseSystemPrompt, 0.2, 4096),
+            (min(summaryBudget, 3_000), baseSystemPrompt + compactExtra, 0.1, 2048),
+            (1_200, MemberPromptBuilder.minimalHostSummarySchemaPrompt(), 0.0, 1024)
         ]
 
         var summaryResult: StructuredResult?
         var lastRawText = ""
-        for attempt in attempts {
+        var diagnostics: [String] = []
+        for (index, attempt) in attempts.enumerated() {
             let compact = attempt.temperature < 0.2
             let summaryTranscript = formatTranscript(
                 turns: state.turns,
@@ -590,11 +592,13 @@ actor DiscussionOrchestrator {
                 ? Self.compactUnresolvedChallenges(
                     state.pendingChallenges,
                     disagreements: state.disagreements,
-                    maxChars: 1400
+                    maxChars: 1000
                 )
                 : unresolvedForPrompt
             let summaryUserPrompt = Self.buildSummaryUserPrompt(
                 question: question,
+                followUpText: followUpText,
+                failedSummary: failedSummary,
                 transcript: summaryTranscript,
                 disagreementsText: disagreementsText,
                 unresolvedText: unresolvedBlock,
@@ -610,37 +614,57 @@ actor DiscussionOrchestrator {
                     systemPrompt: attempt.systemPrompt,
                     userPrompt: summaryUserPrompt,
                     temperature: attempt.temperature,
-                    maxTokens: 4096,
+                    maxTokens: attempt.maxTokens,
                     expectsJSON: true
                 )
                 lastRawText = text
                 let parsed = StructuredResultParser.parse(text)
                 if Self.isUsableSummary(parsed) {
-                    summaryResult = parsed
+                    summaryResult = Self.normalizeUsableSummary(parsed)
                     break
                 }
+                diagnostics.append("第\(index + 1)次：输出未满足结构化口径（\(parsed.parseStrategy.rawValue)）")
             } catch {
                 // 单次尝试的超时/限流/网络错误绝不覆盖已取得的结果，直接进入下一级降级尝试
+                diagnostics.append("第\(index + 1)次：\(Self.diagnosticMessage(error))")
             }
         }
 
-        let finalResult = summaryResult ?? Self.buildLocalSummary(
-            question: question,
-            turns: state.turns,
-            disagreements: state.disagreements,
-            unresolvedChallenges: state.pendingChallenges,
-            resolvedChallenges: state.resolvedChallenges,
-            speechActs: state.speechActs,
-            failedMemberIDs: state.failedMemberIDs,
-            debatedDisagreementIDs: state.debatedDisagreementIDs,
-            participants: participants,
-            priorResult: priorResult,
-            updateSinceRound: updateSinceRound,
-            rawText: lastRawText
-        )
+        let finalResult = summaryResult ?? {
+            if !diagnostics.isEmpty {
+                box.yield(.hostDirective("主持人汇总未能返回可用 JSON（\(diagnostics.joined(separator: "；"))），已启用本地确定性汇总。"))
+            }
+            return Self.buildLocalSummary(
+                question: question,
+                turns: state.turns,
+                disagreements: state.disagreements,
+                unresolvedChallenges: state.pendingChallenges,
+                resolvedChallenges: state.resolvedChallenges,
+                speechActs: state.speechActs,
+                failedMemberIDs: state.failedMemberIDs,
+                debatedDisagreementIDs: state.debatedDisagreementIDs,
+                participants: participants,
+                priorResult: priorResult,
+                updateSinceRound: updateSinceRound,
+                rawText: lastRawText
+            )
+        }()
         box.yield(.summaryParsed(finalResult))
         try? await writer.finalizeSession(sessionID, result: finalResult, status: .completed, usage: state.usage)
         return finalResult
+    }
+
+    nonisolated private static func diagnosticMessage(_ error: Error) -> String {
+        guard let networkError = error as? NetworkError else { return "请求异常" }
+        switch networkError {
+        case .timeout: return "请求超时"
+        case .rateLimited: return "服务限流"
+        case .networkUnavailable: return "网络连接不可用"
+        case .serverError(let status, let message): return "HTTP \(status) \(message)"
+        case .unauthorized: return "鉴权失败"
+        case .decodingFailed(let detail): return "响应解析失败：\(detail)"
+        default: return networkError.localizedDescription
+        }
     }
 
     // MARK: - Inquiry Round
@@ -1438,6 +1462,7 @@ actor DiscussionOrchestrator {
         _ = try await generateAndPersistSummary(
             sessionID: sessionID,
             question: baseQuestion,
+            followUpText: request.trimmedText,
             state: state,
             participants: participants,
             host: host,
@@ -2037,20 +2062,20 @@ actor DiscussionOrchestrator {
             break
         }
         if !vault.isUnlocked { await vault.waitUntilUnlocked() }
-        let request = LLMRequest(
-            systemPrompt: systemPrompt,
-            messages: [ChatMessage(role: .user, content: userPrompt)],
-            model: host.binding.model ?? provider.defaultModel,
-            temperature: temperature,
-            topP: nil,
-            maxTokens: maxTokens,
-            timeout: config.requestTimeout,
-            expectsJSON: expectsJSON,
-            providerID: provider.id
-        )
         let clientFactory = factory
         let baseTimeout = config.requestTimeout
-        do {
+        func perform(_ jsonMode: Bool) async throws -> String {
+            let request = LLMRequest(
+                systemPrompt: systemPrompt,
+                messages: [ChatMessage(role: .user, content: userPrompt)],
+                model: host.binding.model ?? provider.defaultModel,
+                temperature: temperature,
+                topP: nil,
+                maxTokens: maxTokens,
+                timeout: baseTimeout,
+                expectsJSON: jsonMode,
+                providerID: provider.id
+            )
             let response = try await scheduler.run(
                 providerID: provider.id,
                 maxConcurrentPerProvider: config.maxConcurrentPerProvider,
@@ -2081,7 +2106,17 @@ actor DiscussionOrchestrator {
                 }
             )
             return response.text
+        }
+        do {
+            return try await perform(expectsJSON)
         } catch let error as NetworkError {
+            // 部分 OpenAI 兼容服务不支持 response_format=json_object，去掉该字段再试一次
+            if expectsJSON, case .serverError(let status, let message) = error,
+               status == 400,
+               message.localizedCaseInsensitiveContains("response_format")
+                   || message.localizedCaseInsensitiveContains("json_object") {
+                return try await perform(false)
+            }
             if case .unauthorized = error {
                 vault.invalidate(account: provider.keychainAccount)
             }
@@ -2585,7 +2620,8 @@ actor DiscussionOrchestrator {
 
     nonisolated private static func isUsableSummary(_ result: StructuredResult) -> Bool {
         guard result.parseStrategy == .strictJSON || result.parseStrategy == .fencedJSON
-                || result.parseStrategy == .balancedBraceJSON || result.parseStrategy == .repairedJSON else {
+                || result.parseStrategy == .balancedBraceJSON || result.parseStrategy == .repairedJSON
+                || result.parseStrategy == .sectionFallback else {
             return false
         }
         let conclusion = result.finalConclusion.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2593,15 +2629,29 @@ actor DiscussionOrchestrator {
               !conclusion.contains("主持人未给出单一结论"),
               !conclusion.contains("请查看分项内容"),
               !conclusion.contains("主持人汇总服务暂未返回可解析内容") else { return false }
-        // 与 hostSummaryPrompt「5 项字段全部给出、非空」对齐，避免 UI 出现「（无）」
-        return !result.consensus.isEmpty
-            && !result.keyDisagreements.isEmpty
-            && !result.reasoningBasis.isEmpty
-            && !result.risksAndOpenQuestions.isEmpty
+        // 5 项字段中至少 3 项有实质内容即可采信；空数组在落盘前按如实口径补齐，
+        // 避免主持人如实输出「无共识」时被整包判失败并退回本地汇总。
+        let filled = [result.consensus, result.keyDisagreements, result.reasoningBasis,
+                      result.risksAndOpenQuestions].filter { !$0.isEmpty }.count
+        return filled >= 3
+    }
+
+    /// 为主持人 JSON 中留空的数组补一条如实说明，不编造共识或分歧。
+    nonisolated private static func normalizeUsableSummary(_ result: StructuredResult) -> StructuredResult {
+        var copy = result
+        if copy.consensus.isEmpty {
+            copy.consensus = ["本场尚无 ≥2 位成员明确支持的共同判断（独立初轮判断不计入共识）；代表性立场见「推理依据」。"]
+        }
+        if copy.keyDisagreements.isEmpty { copy.keyDisagreements = ["本场未识别到需单列的关键分歧。"] }
+        if copy.reasoningBasis.isEmpty { copy.reasoningBasis = ["主持人汇总未单列可检验依据，详见「全部发言」。"] }
+        if copy.risksAndOpenQuestions.isEmpty { copy.risksAndOpenQuestions = ["主持人汇总未单列风险项，详见「质疑闭环账本」。"] }
+        return copy
     }
 
     nonisolated private static func buildSummaryUserPrompt(
         question: String,
+        followUpText: String,
+        failedSummary: String,
         transcript: String,
         disagreementsText: String,
         unresolvedText: String,
@@ -2609,14 +2659,15 @@ actor DiscussionOrchestrator {
         closureStats: String,
         compact: Bool
     ) -> String {
-        let disagreementBlock = compact ? entryBoundedPrefix(disagreementsText, maxChars: 1400) : disagreementsText
-        let unresolvedBlock = compact ? entryBoundedPrefix(unresolvedText, maxChars: 1400) : unresolvedText
+        let disagreementBlock = compact ? entryBoundedPrefix(disagreementsText, maxChars: 1000) : disagreementsText
+        let unresolvedBlock = compact ? entryBoundedPrefix(unresolvedText, maxChars: 1000) : unresolvedText
         let priorBlock = priorConclusion.isEmpty
             ? "（本场尚无上一版结论，请按首次汇总输出）"
             : priorConclusion
+        let followUpBlock = followUpText.isEmpty ? "" : "\n\n用户本次追问 / 指令：\(followUpText)\n"
+        let failedBlock = failedSummary.isEmpty ? "" : "\n\n以下成员未能发言，不得替他们编造观点，仅可在风险项中说明代表性受限：\n\(failedSummary)\n"
         return """
-        原始问题：\(question)
-
+        原始问题：\(question)\(followUpBlock)\(failedBlock)
         上一版结论：
         \(priorBlock)
 
@@ -2631,10 +2682,10 @@ actor DiscussionOrchestrator {
         全部发言记录（首轮 + 结论变化句 + 最近轮，节选）：
         \(transcript)
 
-        必须逐项对照上一版给出：维持（附依据）/ 修正或翻转（附触发 [T短ID] 与成员）/ 新增 / 删除；
-        未闭环质疑按主题聚合成最多 2 条，并写明已闭环与未闭环数量；
-        结论变化仅统计「结论必须修正 / 权重翻转 / 基准作废」等无条件断言与条件性修正；『结论不翻转』及条件性证伪线不计入结论变化。
-        请严格按系统提示中的 5 项 JSON Schema 输出。
+        把相对上一版的维持 / 修正或翻转（附触发 [T短ID] 与成员）/ 新增 / 删除合并写进 finalConclusion 一段话；
+        不新增字段、不输出对照表；未闭环质疑按主题聚合成最多 2 条并写明已闭环与未闭环数量；
+        『结论不翻转』及条件性证伪线不计入实质结论变化。
+        请严格按系统提示中的 5 项 JSON Schema 输出一个完整闭合的对象。
         """
     }
 
