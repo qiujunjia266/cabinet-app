@@ -13,10 +13,14 @@ enum DisagreementHeuristic {
     ) -> HostDirection {
         let successful = turns.filter { $0.status == .succeeded && !$0.content.isEmpty }
         let byMember = Dictionary(grouping: successful, by: { $0.memberID })
-        let candidates = eligibleMembers.filter { byMember[$0.id] != nil }
+        // 只从「能被 validateDirection 保留」的成员中选分歧对：
+        // 若主持人不可自点名，则候选对不得包含主持人，否则生成的 2 条点名会全部被校验丢弃，出现「有分歧、无辩论」。
+        let candidates = eligibleMembers.filter {
+            byMember[$0.id] != nil && canSummon($0, host: host, allowHostSelfSummon: allowHostSelfSummon)
+        }
 
         guard candidates.count >= 2 else {
-            return HostDirection(disagreements: [], summons: [], converged: true, hostNote: "可用观点不足，提前收敛。")
+            return HostDirection(disagreements: [], summons: [], converged: true, hostNote: "R\(round) 可用观点不足，提前收敛。")
         }
 
         var bestPair: (Member, Member, Turn, Turn)?
@@ -45,38 +49,99 @@ enum DisagreementHeuristic {
         ]
         let draft = DisagreementDraft(
             title: "\(left.shortName) 与 \(right.shortName) 的判断分歧",
-            detail: "本地启发式识别：两位成员在核心判断与推理依据上差异最大（文本相似度 \(String(format: "%.2f", lowestSimilarity))），需就前提假设与适用边界进行交叉质询。",
+            detail: "本地启发式识别：两位成员在核心判断上差异最大（文本相似度 \(String(format: "%.2f", lowestSimilarity))）。"
+                + "\(left.shortName)：\(excerpt(firstSentence(leftTurn.content), limit: 80))；"
+                + "\(right.shortName)：\(excerpt(firstSentence(rightTurn.content), limit: 80))。"
+                + "需就前提假设与适用边界交叉质询。",
             positions: positions,
             relatedTurnIDs: [leftTurn.id, rightTurn.id],
             severity: lowestSimilarity < 0.15 ? .high : .medium
         )
 
-        var summons: [Summon] = []
-        let limit = min(maxSummons, 2)
-        if canSummon(left, host: host, allowHostSelfSummon: allowHostSelfSummon), limit >= 1 {
-            summons.append(Summon(
-                memberID: left.id,
-                mode: .challenge,
-                targetMemberID: right.id,
-                aboutDisagreementIndex: 0,
-                instruction: "请针对 \(right.name) 的核心判断提出质询，指出其前提假设或反面情形。"
-            ))
-        }
-        if canSummon(right, host: host, allowHostSelfSummon: allowHostSelfSummon), summons.count < limit {
-            summons.append(Summon(
-                memberID: right.id,
-                mode: .response,
-                targetMemberID: left.id,
-                aboutDisagreementIndex: 0,
-                instruction: "请正面回应 \(left.name) 的质疑，澄清分歧实质并补强依据。"
-            ))
-        }
+        let summons = debateSummons(
+            for: draft,
+            aboutDisagreementIndex: 0,
+            eligibleMembers: eligibleMembers,
+            host: host,
+            maxSummons: maxSummons,
+            allowHostSelfSummon: allowHostSelfSummon
+        )
+        let note = "R\(round) 主持人输出未能解析，已启用本地确定性分歧识别；"
+            + "自动安排 \(left.shortName) ↔ \(right.shortName) 交叉质询（重复分歧已合并）。"
         return HostDirection(
             disagreements: [draft],
             summons: summons,
             converged: false,
-            hostNote: "主持人本轮输出未能解析，已启用本地确定性分歧识别与点名（重复分歧已自动合并）。"
+            hostNote: note
         )
+    }
+
+    /// 从一项分歧的对立立场生成「质询 + 正面回应」成对点名，保证 memberID 与 targetMemberID 均可通过 validateDirection。
+    static func debateSummons(
+        for draft: DisagreementDraft,
+        aboutDisagreementIndex: Int?,
+        eligibleMembers: [Member],
+        host: Member,
+        maxSummons: Int,
+        allowHostSelfSummon: Bool
+    ) -> [Summon] {
+        let pair = validOpposingPair(
+            positions: draft.positions,
+            eligibleMembers: eligibleMembers,
+            host: host,
+            allowHostSelfSummon: allowHostSelfSummon
+        )
+        guard let (left, right) = pair else { return [] }
+        let limit = min(max(1, maxSummons), 2)
+        var summons: [Summon] = [
+            Summon(
+                memberID: left.id,
+                mode: .challenge,
+                targetMemberID: right.id,
+                aboutDisagreementIndex: aboutDisagreementIndex,
+                instruction: "围绕「\(draft.title)」质询 \(right.name) 的前提假设与适用边界：\(excerpt(draft.detail, limit: 140))；请给出可检验依据与替代判断。"
+            )
+        ]
+        if limit >= 2 {
+            summons.append(Summon(
+                memberID: right.id,
+                mode: .response,
+                targetMemberID: left.id,
+                aboutDisagreementIndex: aboutDisagreementIndex,
+                instruction: "正面回应 \(left.name) 围绕「\(draft.title)」提出的质询，逐条澄清前提、承认合理之处或修正权重，并写明结论是否变化。"
+            ))
+        }
+        return summons
+    }
+
+    private static func validOpposingPair(
+        positions: [DisagreementPosition],
+        eligibleMembers: [Member],
+        host: Member,
+        allowHostSelfSummon: Bool
+    ) -> (Member, Member)? {
+        let ids = positions.map { $0.memberID }
+        guard ids.count >= 2 else { return nil }
+        for i in 0..<ids.count {
+            for j in (i + 1)..<ids.count {
+                guard let left = eligibleMembers.first(where: { $0.id == ids[i] }),
+                      let right = eligibleMembers.first(where: { $0.id == ids[j] }),
+                      left.id != right.id,
+                      canSummon(left, host: host, allowHostSelfSummon: allowHostSelfSummon),
+                      canSummon(right, host: host, allowHostSelfSummon: allowHostSelfSummon) else { continue }
+                return (left, right)
+            }
+        }
+        return nil
+    }
+
+    private static func firstSentence(_ text: String) -> String {
+        let cleaned = text.replacingOccurrences(of: "**", with: "")
+            .replacingOccurrences(of: "\n", with: " ")
+        if let range = cleaned.range(of: "。") {
+            return String(cleaned[..<range.upperBound])
+        }
+        return cleaned
     }
 
     static func supplementSummons(
@@ -95,23 +160,20 @@ enum DisagreementHeuristic {
         var summons: [Summon] = []
         for (originalIndex, draft) in indexed {
             guard summons.count < min(maxSummons, 2) else { break }
-            let candidateIDs = draft.positions.map { $0.memberID }
-            guard let firstID = candidateIDs.first,
-                  let first = eligibleMembers.first(where: { $0.id == firstID }),
-                  canSummon(first, host: host, allowHostSelfSummon: allowHostSelfSummon) else { continue }
-            let target = candidateIDs.dropFirst().compactMap { id in
-                eligibleMembers.first(where: { $0.id == id && id != first.id })
-            }.first
-            summons.append(Summon(
-                memberID: first.id,
-                mode: .challenge,
-                targetMemberID: target?.id,
+            let extra = debateSummons(
+                for: draft,
                 aboutDisagreementIndex: originalIndex,
-                instruction: "请围绕「\(draft.title)」明确你的立场依据，并回应对立观点。"
-            ))
+                eligibleMembers: eligibleMembers,
+                host: host,
+                maxSummons: min(maxSummons, 2) - summons.count,
+                allowHostSelfSummon: allowHostSelfSummon
+            )
+            if extra.isEmpty { continue }
+            summons.append(contentsOf: extra)
         }
         var updated = direction
         updated.summons = summons
+        updated.converged = false
         return updated
     }
 
