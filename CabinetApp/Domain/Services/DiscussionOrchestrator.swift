@@ -541,7 +541,9 @@ actor DiscussionOrchestrator {
         box.yield(.phaseChanged(.summary))
         try? await writer.updatePhase(.summary, for: sessionID)
 
-        let summaryBudget = min(config.transcriptCharBudget, 8_000)
+        // 追问时优先保留最近轮与上一版结论，避免 R0 长文与历史轮次挤占上下文、
+        // 导致推理型模型把输出预算耗尽在思考上而返回空 content。
+        let summaryBudget = min(config.transcriptCharBudget, priorResult == nil ? 8_000 : 6_000)
         let priorConclusion = Self.formatPriorConclusion(priorResult)
         let substantiveUpdates = state.turns.filter { turn in
             turn.status == .succeeded && turn.roundIndex >= updateSinceRound
@@ -585,7 +587,8 @@ actor DiscussionOrchestrator {
             let summaryTranscript = formatTranscript(
                 turns: state.turns,
                 budget: attempt.budget,
-                speechActs: state.speechActs
+                speechActs: state.speechActs,
+                followUpFocus: priorResult != nil
             )
             // 降级尝试按条目边界截断，并按优先级 + 最新轮次排序，避免把 [T短ID] 截断一半
             let unresolvedBlock = compact
@@ -2064,14 +2067,14 @@ actor DiscussionOrchestrator {
         if !vault.isUnlocked { await vault.waitUntilUnlocked() }
         let clientFactory = factory
         let baseTimeout = config.requestTimeout
-        func perform(_ jsonMode: Bool) async throws -> String {
+        func perform(_ jsonMode: Bool, tokenLimit: Int? = nil) async throws -> String {
             let request = LLMRequest(
                 systemPrompt: systemPrompt,
                 messages: [ChatMessage(role: .user, content: userPrompt)],
                 model: host.binding.model ?? provider.defaultModel,
                 temperature: temperature,
                 topP: nil,
-                maxTokens: maxTokens,
+                maxTokens: tokenLimit ?? maxTokens,
                 timeout: baseTimeout,
                 expectsJSON: jsonMode,
                 providerID: provider.id
@@ -2116,6 +2119,13 @@ actor DiscussionOrchestrator {
                message.localizedCaseInsensitiveContains("response_format")
                    || message.localizedCaseInsensitiveContains("json_object") {
                 return try await perform(false)
+            }
+            // 推理模型或网关在 json_object 模式下可能返回空 content（finish_reason=length）：
+            // 去掉 response_format 并加宽输出预算再试，避免三次汇总尝试全部卡在同一模式下。
+            if case .decodingFailed(let detail) = error,
+               detail.contains("响应内容为空") || detail.contains("缺少 choices") {
+                let boosted = min(max((maxTokens ?? 2048) * 2, 4096), 8192)
+                return try await perform(false, tokenLimit: boosted)
             }
             if case .unauthorized = error {
                 vault.invalidate(account: provider.keychainAccount)
@@ -2820,7 +2830,13 @@ actor DiscussionOrchestrator {
                 return lhsEvidence == rhsEvidence ? lhs.offset < rhs.offset : lhsEvidence > rhsEvidence
             }.first?.element
         }
-        for terms in [DisagreementHeuristic.platformAxisTerms, DisagreementHeuristic.verticalAxisTerms] {
+        // 主轴从本场已识别分歧动态判定，避免上一场「平台 vs 垂直」词表错配本场「基础设施 vs 应用层」。
+        let primaryAxisText = disagreements.map { "\($0.title) \($0.detail)" }.joined(separator: " ")
+        let axisPairs: [[String]] = DisagreementHeuristic.axisIDs(primaryAxisText)
+            .contains("infrastructure-vs-application")
+            ? [DisagreementHeuristic.infrastructureAxisTerms, DisagreementHeuristic.applicationAxisTerms]
+            : [DisagreementHeuristic.platformAxisTerms, DisagreementHeuristic.verticalAxisTerms]
+        for terms in axisPairs {
             guard representativePicks.count < 2 else { break }
             guard let pick = bestPick(from: representative, terms: terms, excluding: pickedIDs)
                 ?? bestPick(from: initial, terms: terms, excluding: pickedIDs) else { continue }
@@ -2828,7 +2844,9 @@ actor DiscussionOrchestrator {
             pickedIDs.insert(pick.id)
         }
         if representativePicks.count < 2 {
-            let fallbackPool = (representative + initial).enumerated().filter { !pickedIDs.contains($0.element.id) }
+            // 已有主轴分歧时只在主轴锚定的代表性立场中补齐，避免选到无关赛道（如预防医学）的发言。
+            let fallbackBase = disagreements.isEmpty ? (representative + initial) : representative
+            let fallbackPool = fallbackBase.enumerated().filter { !pickedIDs.contains($0.element.id) }
             for entry in fallbackPool.sorted(by: { lhs, rhs in
                 let lhsEvidence = speechActs[lhs.element.id]?.evidencePoints.count ?? 0
                 let rhsEvidence = speechActs[rhs.element.id]?.evidencePoints.count ?? 0
@@ -3252,11 +3270,12 @@ actor DiscussionOrchestrator {
     private func formatTranscript(
         turns: [Turn],
         budget: Int,
-        speechActs: [UUID: SpeechAct] = [:]
+        speechActs: [UUID: SpeechAct] = [:],
+        followUpFocus: Bool = false
     ) -> String {
         let maxChars = max(1000, budget)
-        let initialCap = maxChars * 35 / 100
-        let changeCap = maxChars * 30 / 100
+        let initialCap = maxChars * (followUpFocus ? 15 : 35) / 100
+        let changeCap = maxChars * (followUpFocus ? 20 : 30) / 100
         var used = 0
         var usedTurnIDs: Set<UUID> = []
 

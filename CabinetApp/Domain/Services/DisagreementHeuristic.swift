@@ -10,12 +10,24 @@ enum DisagreementHeuristic {
     static let verticalAxisTerms: [String] = [
         "垂直", "实现类", "垂直应用", "按结果付费", "pay-per-result", "NRR>120%", "主仓", "结果交付"
     ]
+    /// 规范主轴：基础设施 / 卖铲人侧
+    static let infrastructureAxisTerms: [String] = [
+        "基础设施", "电力", "储能", "电网", "卖铲人", "算力垄断层", "算力硬件", "物理瓶颈", "实物资产"
+    ]
+    /// 规范主轴：应用层 / 工作流嵌入侧
+    static let applicationAxisTerms: [String] = [
+        "应用层", "工作流嵌入", "身份层", "执行密集型", "增量现金流", "行业嵌入"
+    ]
 
     /// 规范对立主轴词表：同一规范主轴 + 同一对立成员对视为重复登记
     private static let canonicalAxes: [String: [String]] = [
         "platform-vs-vertical": [
             "平台型资产", "平台资产", "平台层", "平台租值", "数据飞轮", "网络效应",
             "垂直", "实现类", "按结果付费", "pay-per-result", "压舱石", "观察仓", "主仓"
+        ],
+        "infrastructure-vs-application": [
+            "基础设施", "电力", "储能", "电网", "卖铲人", "算力垄断层", "算力硬件", "物理瓶颈", "实物资产",
+            "应用层", "工作流嵌入", "身份层", "执行密集型", "增量现金流", "行业嵌入"
         ],
         "cost-threshold-vs-timing": [
             "1/10", "触发线", "成本轴", "年降", "建仓时点", "临界点等待"
@@ -33,11 +45,13 @@ enum DisagreementHeuristic {
         return ids
     }
 
-    /// 是否明确站上平台 / 实现主轴的一端（用于区分主轴对立立场与一般性行业共识）
+    /// 是否明确站上任一主轴的一端（用于区分主轴对立立场与一般性行业共识）
     static func isAxisAnchored(_ text: String) -> Bool {
         let platformHits = platformAxisTerms.filter { text.contains($0) }.count
         let verticalHits = verticalAxisTerms.filter { text.contains($0) }.count
-        return max(platformHits, verticalHits) >= 2
+        let infrastructureHits = infrastructureAxisTerms.filter { text.contains($0) }.count
+        let applicationHits = applicationAxisTerms.filter { text.contains($0) }.count
+        return max(platformHits, verticalHits, infrastructureHits, applicationHits) >= 2
     }
 
     static func fallbackDirection(
@@ -338,6 +352,8 @@ enum DisagreementHeuristic {
         ["肥尾", "杠铃", "反脆弱", "黑天鹅", "尾部"],
         platformAxisTerms,
         verticalAxisTerms,
+        infrastructureAxisTerms,
+        applicationAxisTerms,
         ["实现", "连接", "ARR", "范式转换", "推理成本", "成本-能力"],
         ["现金流", "出清", "分化", "资本纪律", "债务周期"]
     ]
