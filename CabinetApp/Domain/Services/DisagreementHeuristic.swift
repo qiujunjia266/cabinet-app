@@ -49,13 +49,24 @@ enum DisagreementHeuristic {
         return ids
     }
 
-    /// 是否明确站上任一主轴的一端（用于区分主轴对立立场与一般性行业共识）
+    /// 是否明确「站队对立」而非仅列举行业：需同时命中一端 ≥2 词且出现对照/排斥措辞，
+    /// 或同时命中两端并明确对比；避免在 R0 只列「储能/电网」的成员被误踢出共识。
     static func isAxisAnchored(_ text: String) -> Bool {
-        let platformHits = platformAxisTerms.filter { text.contains($0) }.count
-        let verticalHits = verticalAxisTerms.filter { text.contains($0) }.count
-        let infrastructureHits = infrastructureAxisTerms.filter { text.contains($0) }.count
-        let applicationHits = applicationAxisTerms.filter { text.contains($0) }.count
-        return max(platformHits, verticalHits, infrastructureHits, applicationHits) >= 2
+        // 只认「明确排斥/站队」措辞；「不是最热的赛道」这类泛化否定不算主轴对立
+        let strongContrast = ["避开", "不要碰", "不碰", "只重仓", "唯一值得重仓", "主仓", "拒绝", "放弃", "而非"]
+        let weakContrast = ["不是", "优于", "vs", "VS", "高于", "远低于"]
+        let poles: [([String], [String])] = [
+            (platformAxisTerms, verticalAxisTerms),
+            (infrastructureAxisTerms, applicationAxisTerms)
+        ]
+        for (left, right) in poles {
+            let lHits = left.filter { text.contains($0) }.count
+            let rHits = right.filter { text.contains($0) }.count
+            guard max(lHits, rHits) >= 2 else { continue }
+            if strongContrast.contains(where: { text.contains($0) }) { return true }
+            if lHits >= 1 && rHits >= 1 && weakContrast.contains(where: { text.contains($0) }) { return true }
+        }
+        return false
     }
 
     static func fallbackDirection(
@@ -326,13 +337,13 @@ enum DisagreementHeuristic {
         return shared
     }
 
-    /// 判断两条结论/分歧文案是否属于同一讨论主轴（字面相似度、概念簇重叠与规范主轴任一命中）
+    /// 判断两条结论/分歧文案是否表达同一主张（字面相似度 + 概念簇重叠）。
+    /// 不含「共享任一规范主轴」：规范主轴去重发生在登记层 isDuplicate（有成员对上下文），
+    /// 汇总层只按文案重合去重，避免把不同成员对的独立分歧误并导致数量口径不一致。
     static func isSameAxis(_ left: String, _ right: String) -> Bool {
         let a = similarity(left, right)
         let shared = conceptSignature(left).intersection(conceptSignature(right)).count
-        return a >= 0.48
-            || (shared >= 2 && a >= 0.26)
-            || !axisIDs(left).intersection(axisIDs(right)).isEmpty
+        return a >= 0.48 || (shared >= 2 && a >= 0.26)
     }
 
     /// 判断新分歧草稿是否与既有分歧语义重复，替代「标题|详情」精确字符串去重
