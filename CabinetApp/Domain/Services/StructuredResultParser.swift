@@ -2,8 +2,41 @@ import Foundation
 
 /// 结构化结论六级降级解析器：严格 JSON → 围栏 → 平衡括号 → 修复 → 章节 → 纯文本。
 enum StructuredResultParser {
+    /// 英文推理前缀正则：推理型模型常先写「Let me analyze this task carefully...」再给正文，
+    /// 若不剥离，后续 JSON / Markdown 五段式会被整包当作纯文本丢弃。
+    nonisolated private static let reasoningPreamblePattern =
+        #"^\s*(?:Let me|I need to|I will|I'll|First|Now|Wait|To answer|The user|The topic|This is|I must|Before|Step\s*\d|Okay|Sure)[,.:;\s\-—]"#
+
+    /// 剥离开头的英文思考引导段，停在第一条 JSON 花括号、Markdown 标题或中文实质行。
+    /// 只跳过明确的英文推理行，绝不删除中文业务内容。
+    nonisolated static func stripLeadingReasoningPreamble(_ rawText: String) -> String {
+        let lines = rawText.components(separatedBy: .newlines)
+        var skipUntil = 0
+        for line in lines {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty { skipUntil += 1; continue }
+            let cjk = countCJK(trimmed)
+            let letters = countASCIILetters(trimmed)
+            let isReasoningLine = isMetaLine(trimmed)
+                || isMetaLinePrefix(trimmed)
+                || isEnglishOnlyReasoningLine(trimmed)
+                || (cjk < 8 && letters >= 12
+                    && trimmed.range(of: reasoningPreamblePattern, options: [.regularExpression, .caseInsensitive]) != nil)
+            if isReasoningLine && !trimmed.contains("{") && !trimmed.hasPrefix("#") {
+                skipUntil += 1
+                continue
+            }
+            break
+        }
+        guard skipUntil > 0, skipUntil < lines.count else { return rawText }
+        let stripped = lines.dropFirst(skipUntil).joined(separator: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return stripped.isEmpty ? rawText : stripped
+    }
+
     static func parse(_ rawText: String) -> StructuredResult {
-        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let source = stripLeadingReasoningPreamble(rawText)
+        let trimmed = source.trimmingCharacters(in: .whitespacesAndNewlines)
         // 本地确定性汇总会把 5 项序列化进 rawText；带哨兵字段时必须保留「本地汇总」标识，
         // 避免用户点击「重新解析原文」后被误判为「严格 JSON」，掩盖降级事实。
         if trimmed.contains("\"__cabinetLocalSummary\""),
@@ -12,8 +45,8 @@ enum StructuredResultParser {
            let local = makeResult(from: object, strategy: .localDeterministic, rawText: rawText) {
             return local
         }
-        let fenced = JSONRepair.fencedJSON(from: rawText)
-        let balanced = JSONRepair.balancedBraceJSON(from: rawText)
+        let fenced = JSONRepair.fencedJSON(from: source)
+        let balanced = JSONRepair.balancedBraceJSON(from: source)
         // 主持人常在说明文字后直接跟一个被截断的 JSON 对象；先按全文补齐截断，再尝试围栏与平衡片段。
         let truncatedFull = JSONRepair.closeTruncatedJSON(from: trimmed) ?? ""
         let truncatedFenced = JSONRepair.closeTruncatedJSON(from: fenced ?? "") ?? ""
@@ -35,16 +68,19 @@ enum StructuredResultParser {
             }
             return result
         }
-        if let recovered = partialJSONRecovery(rawText), Self.isCredibleSummary(recovered) {
+        if let recovered = partialJSONRecovery(source), Self.isCredibleSummary(recovered) {
             return recovered
         }
-        if let sectioned = sectionFallback(rawText), Self.isCredibleSummary(sectioned) {
+        if let sectioned = sectionFallback(source), Self.isCredibleSummary(sectioned) {
             return sectioned
         }
+        let fallbackText = trimmed.isEmpty
+            ? rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+            : trimmed
         return StructuredResult(
-            finalConclusion: trimmed.isEmpty
+            finalConclusion: fallbackText.isEmpty
                 ? "主持人汇总服务暂未返回可解析内容，请结合本场实际发言与分歧记录复核。"
-                : trimmed,
+                : fallbackText,
             consensus: [],
             keyDisagreements: [],
             reasoningBasis: [],
@@ -74,7 +110,10 @@ enum StructuredResultParser {
         "请严格按以下五个标题输出", "不要输出其他标题、推理过程或对本指令的复述",
         "输出一个完整闭合的对象", "no other titles", "as an AI language model",
         "Original question:", "Previous version conclusion:", "Closed-loop statistics:",
-        "Full statements (excerpts):", "解析策略", "sectionFallback", "plainTextFallback"
+        "Full statements (excerpts):", "Let me analyze this task carefully",
+        "Let me analyze this discussion", "Let me analyze", "The user wants me to",
+        "The topic is about", "I need to analyze", "I'll analyze",
+        "解析策略", "sectionFallback", "plainTextFallback"
     ]
 
     /// 仅作为行尾英文自语裁剪规则的标记：它们在 metaMarkers 中登记，但由 stripEnglishScaffold

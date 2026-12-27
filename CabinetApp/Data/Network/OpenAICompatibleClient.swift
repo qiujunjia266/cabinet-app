@@ -47,13 +47,13 @@ struct OpenAICompatibleClient: LLMClient, Sendable {
             throw NetworkError.serverError(status: 400, message: RedactedLogger.redacted(message))
         }
         let finishReason = envelope.choices?.first?.finishReason ?? "未知"
-        let text = envelope.choices?.compactMap { $0.message?.content }
+        let primaryText = envelope.choices?.compactMap { $0.message?.content }
             .first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
             ?? envelope.choices?.compactMap { $0.text }
                 .first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-            ?? envelope.choices?.compactMap { $0.message?.reasoningContent }
-                .first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-        guard let text else {
+        let reasoningText = envelope.choices?.compactMap { $0.message?.reasoningContent }
+            .first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        guard let text = primaryText ?? reasoningText else {
             let reason = finishReason == "length"
                 ? "finish_reason=length，输出预算被推理或长度耗尽"
                 : "finish_reason=\(finishReason)"
@@ -63,7 +63,9 @@ struct OpenAICompatibleClient: LLMClient, Sendable {
             text: text,
             promptTokens: envelope.usage?.promptTokens,
             completionTokens: envelope.usage?.completionTokens,
-            latency: latency
+            latency: latency,
+            reasoningFallback: primaryText == nil,
+            finishReason: finishReason
         )
     }
 

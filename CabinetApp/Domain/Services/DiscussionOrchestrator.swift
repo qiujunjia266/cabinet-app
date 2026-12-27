@@ -584,9 +584,9 @@ actor DiscussionOrchestrator {
         """
         let attempts: [(budget: Int, systemPrompt: String, temperature: Double, maxTokens: Int, expectsJSON: Bool)] = [
             (summaryBudget, baseSystemPrompt, 0.2, 4096, true),
-            (min(summaryBudget, 3_000), baseSystemPrompt + compactExtra, 0.1, 2048, true),
-            (1_200, MemberPromptBuilder.minimalHostSummarySchemaPrompt(), 0.0, 2048, true),
-            (1_200, sectionPrompt, 0.0, 1024, false)
+            (min(summaryBudget, 3_000), baseSystemPrompt + compactExtra, 0.1, 4096, true),
+            (1_200, MemberPromptBuilder.minimalHostSummarySchemaPrompt(), 0.0, 4096, true),
+            (1_200, sectionPrompt, 0.0, 4096, false)
         ]
 
         var summaryResult: StructuredResult?
@@ -629,17 +629,44 @@ actor DiscussionOrchestrator {
                     userPrompt: summaryUserPrompt,
                     temperature: attempt.temperature,
                     maxTokens: attempt.maxTokens,
-                    expectsJSON: attempt.expectsJSON
+                    expectsJSON: attempt.expectsJSON,
+                    allowReasoningRescue: true
                 )
                 lastRawText = text
-                let parsed = StructuredResultParser.parse(text)
+                var parsed = StructuredResultParser.parse(text)
+                var rescueText: String?
+                if !Self.isUsableSummary(parsed), Self.isReasoningDominant(text) {
+                    // content 直接带英文思考前缀时，客户端看不到 reasoningFallback；
+                    // 这里同样用加宽预算 + 关闭 response_format 抢救一次。
+                    let boosted = min(max(attempt.maxTokens * 2, 6144), 12288)
+                    if let retry = try? await callHost(
+                        provider: hostProvider,
+                        host: host,
+                        config: config,
+                        systemPrompt: attempt.systemPrompt,
+                        userPrompt: summaryUserPrompt,
+                        temperature: attempt.temperature,
+                        maxTokens: attempt.maxTokens,
+                        expectsJSON: false,
+                        tokenLimit: boosted
+                    ) {
+                        rescueText = retry
+                        let rescueParsed = StructuredResultParser.parse(retry)
+                        if Self.isUsableSummary(rescueParsed) {
+                            summaryResult = Self.normalizeUsableSummary(rescueParsed)
+                            break
+                        }
+                    }
+                }
                 if Self.isUsableSummary(parsed) {
                     summaryResult = Self.normalizeUsableSummary(parsed)
                     break
                 }
-                let preview = text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(60)
+                let previewText = rescueText ?? text
+                let preview = previewText.trimmingCharacters(in: .whitespacesAndNewlines).prefix(60)
                     .replacingOccurrences(of: "\n", with: " ")
-                diagnostics.append("第\(index + 1)次：输出未满足结构化口径（\(parsed.parseStrategy.rawValue)）"
+                let reasoningNote = Self.isReasoningDominant(text) ? "（仅返回推理内容，已尝试加宽预算重试）" : ""
+                diagnostics.append("第\(index + 1)次：输出未满足结构化口径（\(parsed.parseStrategy.rawValue)）\(reasoningNote)"
                     + (preview.isEmpty ? "" : "，开头「\(preview)…」"))
             } catch {
                 // 单次尝试的超时/限流/网络错误绝不覆盖已取得的结果，直接进入下一级降级尝试
@@ -2066,6 +2093,21 @@ actor DiscussionOrchestrator {
         return TurnOutcome(turn: turn)
     }
 
+    /// 判断主持人输出是否为英文推理自语（推理型模型把预算耗在思考、正文未产出或只有思考前缀）
+    nonisolated private static func isReasoningDominant(_ text: String) -> Bool {
+        let head = String(text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(180))
+        guard !head.isEmpty else { return false }
+        let cjk = head.unicodeScalars.filter { $0.value >= 0x4E00 && $0.value <= 0x9FFF }.count
+        let letters = head.unicodeScalars.filter {
+            ($0.value >= 0x41 && $0.value <= 0x5A) || ($0.value >= 0x61 && $0.value <= 0x7A)
+        }.count
+        if cjk >= 20 { return false }
+        if letters >= 40 && letters > cjk * 3 { return true }
+        let markers = ["Let me analyze", "Let me think", "The user wants me to",
+                       "The topic is about", "I need to analyze", "Let me structure"]
+        return markers.contains { head.localizedCaseInsensitiveContains($0) }
+    }
+
     private func callHost(
         provider: ProviderConfig?,
         host: Member,
@@ -2074,7 +2116,9 @@ actor DiscussionOrchestrator {
         userPrompt: String,
         temperature: Double,
         maxTokens: Int?,
-        expectsJSON: Bool
+        expectsJSON: Bool,
+        tokenLimit: Int? = nil,
+        allowReasoningRescue: Bool = false
     ) async throws -> String {
         guard let provider else { throw NetworkError.missingAPIKey(providerName: "主持人未配置服务") }
         switch vault.availability(for: provider.keychainAccount) {
@@ -2086,7 +2130,7 @@ actor DiscussionOrchestrator {
         if !vault.isUnlocked { await vault.waitUntilUnlocked() }
         let clientFactory = factory
         let baseTimeout = config.requestTimeout
-        func perform(_ jsonMode: Bool, tokenLimit: Int? = nil) async throws -> String {
+        func perform(_ jsonMode: Bool, tokenLimit: Int? = nil) async throws -> LLMResponse {
             let request = LLMRequest(
                 systemPrompt: systemPrompt,
                 messages: [ChatMessage(role: .user, content: userPrompt)],
@@ -2127,24 +2171,39 @@ actor DiscussionOrchestrator {
                     return try await client.complete(attemptRequest)
                 }
             )
-            return response.text
+            return response
         }
         do {
-            return try await perform(expectsJSON)
+            let response = try await perform(expectsJSON, tokenLimit: tokenLimit)
+            // 推理型模型把 max_tokens 耗尽在思考时，正式 content 为空，只能回退 reasoning_content；
+            // 此时立即用更大输出预算 + 关闭 response_format 再试一次，避免四次汇总全都只拿到思考前缀。
+            if allowReasoningRescue, response.reasoningFallback,
+               Self.isReasoningDominant(response.text), tokenLimit == nil {
+                let boosted = min(max((maxTokens ?? 2048) * 3, 6144), 12288)
+                let rescued = try await perform(false, tokenLimit: boosted)
+                if !rescued.reasoningFallback || !Self.isReasoningDominant(rescued.text) {
+                    return rescued.text
+                }
+                return StructuredResultParser.stripLeadingReasoningPreamble(rescued.text)
+            }
+            return response.text
         } catch let error as NetworkError {
             // 部分 OpenAI 兼容服务不支持 response_format=json_object，去掉该字段再试一次
             if expectsJSON, case .serverError(let status, let message) = error,
                status == 400,
                message.localizedCaseInsensitiveContains("response_format")
                    || message.localizedCaseInsensitiveContains("json_object") {
-                return try await perform(false)
+                return try await perform(false).text
             }
             // 推理模型或网关在 json_object 模式下可能返回空 content（finish_reason=length）：
             // 去掉 response_format 并加宽输出预算再试，避免三次汇总尝试全部卡在同一模式下。
             if case .decodingFailed(let detail) = error,
                detail.contains("响应内容为空") || detail.contains("缺少 choices") {
                 let boosted = min(max((maxTokens ?? 2048) * 2, 4096), 8192)
-                return try await perform(false, tokenLimit: boosted)
+                let rescued = try await perform(false, tokenLimit: boosted)
+                return rescued.reasoningFallback
+                    ? StructuredResultParser.stripLeadingReasoningPreamble(rescued.text)
+                    : rescued.text
             }
             if case .unauthorized = error {
                 vault.invalidate(account: provider.keychainAccount)
@@ -2741,6 +2800,42 @@ actor DiscussionOrchestrator {
         return String(beforeSecond.trimmingCharacters(in: .whitespacesAndNewlines).prefix(160))
     }
 
+    /// 当言语行为分类未能抽出反面情形时，直接从初轮「③最担心的反面情形」小节做确定性兜底，
+    /// 避免风险栏只剩「主持人汇总服务暂不可用」这类无信息占位句。
+    nonisolated private static func fallbackSelfRiskLines(from initial: [Turn]) -> [String] {
+        let markers = ["③最担心", "最担心的反面情形", "最担心的一个反面情形", "我担心", "我最怕", "反面情形：", "反面情形:"]
+        let quoted = ["你自己列出", "你自列", "你列出的", "对方列出", "其自列", "其最担心",
+                      "其所担心", "他最担心", "我将其升格", "而非作为反面情形", "恰自证我论",
+                      "其反面情形", "上述反面情形", "该反面情形"]
+        var lines: [String] = []
+        for turn in initial {
+            for rawLine in turn.content.components(separatedBy: .newlines) {
+                let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+                    .replacingOccurrences(of: "**", with: "")
+                guard markers.contains(where: { line.contains($0) }),
+                      !quoted.contains(where: { line.contains($0) }) else { continue }
+                var body = line
+                if let colon = body.firstIndex(of: "：") {
+                    let head = String(body[..<colon])
+                        .trimmingCharacters(in: CharacterSet(charactersIn: "①②③④⑤⑥⑦⑧⑨⑩ ：:"))
+                    if head.contains("最担心") || head.contains("反面情形") {
+                        body = String(body[body.index(after: colon)...])
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                    }
+                }
+                body = body.trimmingCharacters(in: CharacterSet(charactersIn: "①②③④⑤⑥⑦⑧⑨⑩ ：:"))
+                if let dot = body.firstIndex(of: "。") { body = String(body[..<dot]) }
+                // 纯标题行（无冒号正文）不入风险栏
+                let pureTitles = ["最担心的反面情形", "最担心的一个反面情形", "最担心的反面", "最担心", "反面情形", "我担心"]
+                guard body.count >= 8, !pureTitles.contains(body) else { continue }
+                let entry = "[\(DateFormatting.shortID(turn.id))] \(turn.memberName)(R0) 反面情形：\(cleanExcerpt(body, limit: 100))"
+                if !lines.contains(entry) { lines.append(entry) }
+                if lines.count >= 4 { return lines }
+            }
+        }
+        return lines
+    }
+
     /// 所有模型尝试均失败或解析为空时的本地确定性汇总：严格按「识别出的言语行为」分类，不把单方初轮判断冒充共识，
     /// 不按字数取最长发言当推理依据，质疑/回应/结论变化数量全部取自真实发言。
     nonisolated private static func buildLocalSummary(
@@ -2819,10 +2914,14 @@ actor DiscussionOrchestrator {
         representative = remainingRepresentative
         let consensusMemberIDs = Set(consensusGroups.flatMap { $0.map { $0.id } })
         let consensus = consensusGroups.map { group -> String in
-            let roster = group.map { "\($0.memberName) [T\(DateFormatting.shortID($0.id))]" }
+            let example = group[0]
+            let roster = group.dropFirst().prefix(5).map { $0.memberName }
                 .joined(separator: "、")
-            let core = initialCores[group[0].id] ?? coreJudgement(of: group[0].content)
-            return "主题层面共同指向（\(roster)）：\(cleanExcerpt(core, limit: 120))（独立初轮判断不等于具体仓位共识）"
+            let more = group.count > 6 ? "等 \(group.count) 位成员" : "共 \(group.count) 位成员"
+            let core = initialCores[example.id] ?? coreJudgement(of: example.content)
+            // 示例立场必须归属到具体成员，避免把单方初轮判断冒充全员共同结论；
+            // 成员名单不超过 5 人，避免长名单淹没共识本身。
+            return "主题层面共同指向（\(roster)\(more)）；示例立场 [T\(DateFormatting.shortID(example.id))] \(example.memberName)：\(cleanExcerpt(core, limit: 80))（独立初轮判断不等于具体仓位共识）"
         }
         let consensusLines: [String] = consensus.isEmpty
             ? (initial.isEmpty
@@ -2901,11 +3000,19 @@ actor DiscussionOrchestrator {
         for turn in representativePicks {
             basisLines.append("[T\(DateFormatting.shortID(turn.id))] 初轮代表性立场（非共识，\(turn.memberName)）：\(cleanExcerpt(turn.content, limit: 110))")
         }
+        var evidencePerMember: [UUID: Int] = [:]
         for turn in succeeded.reversed() {
             guard let act = speechActs[turn.id] else { continue }
             for point in act.evidencePoints {
+                // 排除「（承认+澄清）：接受三层各自宣告」这类收敛表态，只保留可检验判据与证据句
+                let isExplicitEvidence = ["可检验", "判据", "检验", "证伪", "回测", "领先指标", "观测时点", "检验标准"]
+                    .contains { point.contains($0) }
+                guard isExplicitEvidence, (evidencePerMember[turn.id] ?? 0) < 2 else { continue }
                 let line = "[\(DateFormatting.shortID(turn.id))] \(turn.memberName)(R\(turn.roundIndex))：\(cleanExcerpt(point, limit: 110))"
-                if !basisLines.contains(line) { basisLines.append(line) }
+                if !basisLines.contains(line) {
+                    basisLines.append(line)
+                    evidencePerMember[turn.id, default: 0] += 1
+                }
                 if basisLines.count >= 5 { break }
             }
             if basisLines.count >= 5 { break }
@@ -2935,6 +3042,15 @@ actor DiscussionOrchestrator {
         let failedNames = participants.filter { failedMemberIDs.contains($0.id) }.map { $0.name }
         if !failedNames.isEmpty {
             riskLines.append("发言失败成员（代表性受限，非回避）：\(failedNames.joined(separator: "、"))")
+        }
+        if riskLines.isEmpty {
+            riskLines.append(contentsOf: fallbackSelfRiskLines(from: initial))
+        }
+        if riskLines.isEmpty {
+            for item in disagreements where item.detail.contains("未闭环") || item.detail.contains("尚未") {
+                riskLines.append("【待确认】\(item.title)：\(cleanExcerpt(item.detail, limit: 100))")
+                if riskLines.count >= 3 { break }
+            }
         }
         if riskLines.isEmpty {
             riskLines.append("主持人汇总服务暂不可用，以上条目仅基于实际发言与分歧记录，建议人工复核未决问题。")
