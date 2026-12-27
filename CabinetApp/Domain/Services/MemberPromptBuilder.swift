@@ -68,15 +68,15 @@ enum MemberPromptBuilder {
         unresolvedChallenges: String = "",
         allowHostSelfSummon: Bool = false
     ) -> String {
-        let whitelist = members.map { "- \($0.id.uuidString) : \($0.name)" }.joined(separator: "\n")
+        let whitelist = members.map { "- \($0.name)" }.joined(separator: "\n")
         let unresolvedSection = unresolvedChallenges.isEmpty
             ? ""
             : "\n\n尚未回应的质疑清单（必须优先点名被质疑者以 response 模式正面回应，不得跳过）：\n\(unresolvedChallenges)\n"
         return """
         你是本场内阁讨论的主持人，负责识别真实分歧并安排下一轮点名。
-        必须严格输出一个 JSON 对象，不要输出任何解释文字或 Markdown 围栏。
+        必须严格输出一个完整闭合的 JSON 对象，不要输出解释文字或 Markdown 围栏。
 
-        参与成员 UUID 白名单（memberID / targetMemberID 必须来自此列表，禁止编造 UUID）：
+        参与成员姓名白名单（memberID / targetMemberID 直接填写成员姓名，禁止编造新名字）：
         \(whitelist)
 
         JSON Schema：
@@ -84,29 +84,29 @@ enum MemberPromptBuilder {
           "disagreements": [
             {
               "title": "分歧标题",
-              "detail": "分歧实质",
-              "positions": [{"memberID": "白名单UUID", "memberName": "成员名", "stance": "立场摘要"}],
-              "relatedTurnIDs": ["相关发言的完整UUID"],
+              "detail": "分歧实质（不超过 80 字）",
+              "positions": [{"memberID": "成员姓名", "memberName": "成员姓名", "stance": "立场摘要"}],
+              "relatedTurnIDs": [],
               "severity": "high|medium|low"
             }
           ],
           "summons": [
             {
-              "memberID": "被点名成员UUID",
+              "memberID": "被点名成员姓名",
               "mode": "challenge|response",
-              "targetMemberID": "质询或被回应的对象UUID（可为 null）",
+              "targetMemberID": "对象成员姓名（可为 null）",
               "aboutDisagreementIndex": 0,
-              "instruction": "给该成员的具体指令"
+              "instruction": "具体指令（不超过 60 字）"
             }
           ],
           "converged": false,
-          "hostNote": "主持人阶段小结（可选）"
+          "hostNote": "主持人阶段小结（可选，不超过 40 字）"
         }
         规则：
-        - 输出必须精简（不超过 600 字）、完整闭合，不要 Markdown 围栏或任何解释文字。
-        - 固定输出最多 1 条最关键的 high 分歧和 2 条点名（一条 challenge、一条 response），positions 只写 2 名对立成员，relatedTurnIDs 可直接输出 []。
-        - 字段可以省略但不得截断：memberID 与 targetMemberID 必须原样复制白名单 UUID；若记不清 UUID，可写成员姓名，系统会自动映射，但禁止编造新 ID。
-        - 分歧去重：同一组对立立场（如「肥尾/弱复苏」「跳变/线性」）不得以不同措辞重复登记为多条分歧；只有出现新的争论维度才另行登记。
+        - 输出务必精简、完整闭合，不要 Markdown 围栏或任何解释文字；字段可省略但不得截断。
+        - 固定输出最多 1 条最关键的 high 分歧和 2 条点名（一条 challenge、一条 response），positions 只写 2 名对立成员，relatedTurnIDs 固定输出 []。
+        - memberID 与 targetMemberID 直接写上面的成员姓名（系统自动映射为 ID），不要输出长 UUID，以免超长截断。
+        - 分歧去重：同一组对立立场（如「个体杠杆 vs BEC 垄断」「哑铃 vs 双极窄带」）不得以不同措辞重复登记；只有出现新的争论维度才另行登记。
         - 质疑对象可指向一名、多名（双方/两派）或全体；positions 只列真实持有对立立场的成员，不得把单方初轮判断写成共识。
         - \(allowHostSelfSummon ? "用户已允许主持人自点名；" : "不得点名主持人自己；")不得自指（memberID == targetMemberID）。
         - 只要 disagreements 非空，summons 就不得为空，必须安排对立双方交叉质询；质疑未闭环前不得将 converged 设为 true。

@@ -9,7 +9,8 @@ enum DisagreementHeuristic {
         eligibleMembers: [Member],
         host: Member,
         maxSummons: Int,
-        allowHostSelfSummon: Bool
+        allowHostSelfSummon: Bool,
+        existingDisagreements: [Disagreement] = []
     ) -> HostDirection {
         // 成对点名至少需要 2 个名额；额度不足时直接收敛，避免后续 validateDirection 截断成半对点名
         guard maxSummons >= 2 else {
@@ -23,45 +24,60 @@ enum DisagreementHeuristic {
         let candidates = eligibleMembers.filter {
             byMember[$0.id] != nil && canSummon($0, host: host, allowHostSelfSummon: allowHostSelfSummon)
         }
+        let memberByID = Dictionary(eligibleMembers.map { ($0.id, $0) },
+                                    uniquingKeysWith: { first, _ in first })
 
         guard candidates.count >= 2 else {
             return HostDirection(disagreements: [], summons: [], converged: true, hostNote: "R\(round) 可用观点不足，提前收敛。")
         }
 
-        var bestPair: (Member, Member, Turn, Turn)?
-        var lowestSimilarity = Double.infinity
-        for i in 0..<candidates.count {
-            for j in (i + 1)..<candidates.count {
-                let left = candidates[i]
-                let right = candidates[j]
-                guard let leftTurn = byMember[left.id]?.last,
-                      let rightTurn = byMember[right.id]?.last else { continue }
-                let similarity = jaccard(leftTurn.content, rightTurn.content)
-                if similarity < lowestSimilarity {
-                    lowestSimilarity = similarity
-                    bestPair = (left, right, leftTurn, rightTurn)
-                }
+        // 只认真实发生的「质询 → 被质疑者」互动，禁止拿全文 Jaccard 最低的两条发言制造伪分歧：
+        // 旧实现会拿「回应 [T14C7B5]」与「初轮核心判断」拼成「文本相似度 0.01」的假分歧（R6/R7 BUG）。
+        var bestPair: (Member, Member, Turn, Turn, Double)?
+        for turn in successful where turn.roundIndex > 0
+                && (turn.kind == .challenge || turn.kind == .response)
+                && canSummon(memberByID[turn.memberID] ?? host, host: host, allowHostSelfSummon: allowHostSelfSummon) {
+            guard let targetID = turn.targetMemberID,
+                  let right = memberByID[targetID],
+                  canSummon(right, host: host, allowHostSelfSummon: allowHostSelfSummon),
+                  right.id != turn.memberID,
+                  let left = memberByID[turn.memberID],
+                  let rightTurn = byMember[right.id]?.last else { continue }
+            let similarity = jaccard(firstSentence(turn.content), firstSentence(rightTurn.content))
+            if bestPair == nil || similarity < bestPair!.4 {
+                bestPair = (left, right, turn, rightTurn, similarity)
             }
         }
 
-        guard let (left, right, leftTurn, rightTurn) = bestPair else {
-            return HostDirection(disagreements: [], summons: [], converged: true, hostNote: nil)
+        guard let (left, right, leftTurn, rightTurn, similarity) = bestPair else {
+            return HostDirection(
+                disagreements: [], summons: [], converged: true,
+                hostNote: "R\(round) 主持人输出未能解析；当前发言尚未形成可核验的双向交锋，暂不新增分歧，待后续轮次继续。"
+            )
         }
 
         let positions = [
-            DisagreementPosition(memberID: left.id, memberName: left.name, stance: excerpt(leftTurn.content, limit: 90)),
-            DisagreementPosition(memberID: right.id, memberName: right.name, stance: excerpt(rightTurn.content, limit: 90))
+            DisagreementPosition(memberID: left.id, memberName: left.name, stance: excerpt(firstSentence(leftTurn.content), limit: 90)),
+            DisagreementPosition(memberID: right.id, memberName: right.name, stance: excerpt(firstSentence(rightTurn.content), limit: 90))
         ]
+        let summary = "\(left.shortName) 与 \(right.shortName) 关于「\(disagreementTitle(in: leftTurn.content) ?? "前提与适用边界")」的交锋"
         let draft = DisagreementDraft(
-            title: "\(left.shortName) 与 \(right.shortName) 的判断分歧",
-            detail: "本地启发式识别：两位成员在核心判断上差异最大（文本相似度 \(String(format: "%.2f", lowestSimilarity))）。"
+            title: summary,
+            detail: "本地确定性识别：由 \(left.shortName) 在 R\(leftTurn.roundIndex) 发起质询/回应，"
+                + "\(right.shortName) 代表作出的立场回应（核心句相似度 \(String(format: "%.2f", similarity))）。"
                 + "\(left.shortName)：\(excerpt(firstSentence(leftTurn.content), limit: 80))；"
-                + "\(right.shortName)：\(excerpt(firstSentence(rightTurn.content), limit: 80))。"
-                + "需就前提假设与适用边界交叉质询。",
+                + "\(right.shortName)：\(excerpt(firstSentence(rightTurn.content), limit: 80))。",
             positions: positions,
             relatedTurnIDs: [leftTurn.id, rightTurn.id],
-            severity: lowestSimilarity < 0.15 ? .high : .medium
+            severity: .medium
         )
+        // 与既有分歧做语义去重：重复主轴只收敛，不再换措辞登记新分歧
+        if isDuplicate(draft, among: existingDisagreements) {
+            return HostDirection(
+                disagreements: [], summons: [], converged: true,
+                hostNote: "R\(round) 主持人输出未能解析；本轮交锋与此前分歧主轴重复，已合并收敛，不新增分歧。"
+            )
+        }
 
         let summons = debateSummons(
             for: draft,
@@ -72,7 +88,7 @@ enum DisagreementHeuristic {
             allowHostSelfSummon: allowHostSelfSummon
         )
         let note = "R\(round) 主持人输出未能解析，已启用本地确定性分歧识别；"
-            + "自动安排 \(left.shortName) ↔ \(right.shortName) 交叉质询（重复分歧已合并）。"
+            + "基于真实质询关系安排 \(left.shortName) ↔ \(right.shortName) 交叉质询（闭环以实际发言为准）。"
         return HostDirection(
             disagreements: [draft],
             summons: summons,
@@ -150,6 +166,13 @@ enum DisagreementHeuristic {
         return cleaned
     }
 
+    private static func disagreementTitle(in text: String) -> String? {
+        guard let start = text.range(of: "围绕「"),
+              let end = text[start.upperBound...].range(of: "」") else { return nil }
+        let title = String(text[start.upperBound..<end.lowerBound])
+        return title.isEmpty ? nil : String(title.prefix(28))
+    }
+
     static func supplementSummons(
         direction: HostDirection,
         sessionID: UUID,
@@ -188,6 +211,13 @@ enum DisagreementHeuristic {
         jaccard(left, right)
     }
 
+    /// 判断两条结论/分歧文案是否属于同一讨论主轴（结合字面相似度与概念簇重叠）
+    static func isSameAxis(_ left: String, _ right: String) -> Bool {
+        let a = similarity(left, right)
+        let shared = conceptSignature(left).intersection(conceptSignature(right)).count
+        return a >= 0.48 || (shared >= 2 && a >= 0.26)
+    }
+
     /// 判断新分歧草稿是否与既有分歧语义重复，替代「标题|详情」精确字符串去重
     static func isDuplicate(_ draft: DisagreementDraft, among existing: [Disagreement]) -> Bool {
         isDuplicate(title: draft.title, detail: draft.detail, among: existing)
@@ -197,12 +227,41 @@ enum DisagreementHeuristic {
         isDuplicate(title: item.title, detail: item.detail, among: existing)
     }
 
+    /// 同一讨论主轴的概念簇：中文改写后字面 Jaccard 往往很低（如「哑铃型分层」vs「长尾幂律增厚带」），
+    /// 仅靠 0.62 的字面阈值会放过 4~5 条同主轴分歧；结合概念簇重叠做语义去重。
+    private static let conceptClusters: [[String]] = [
+        ["BEC", "垄断", "寡头", "双寡头", "集中", "窄带", "分发租", "注意力租", "租金", "收租"],
+        ["个体杠杆", "长尾", "哑铃", "创作者", "个体所有者", "特殊知识", "幂律", "增厚带", "自有受众"],
+        ["确定性", "安全感", "场景", "点线面体", "生存战", "确定性溢价", "情绪价值"],
+        ["制度", "组织", "韧性", "淘汰赛", "熵减", "人治"],
+        ["肥尾", "杠铃", "反脆弱", "黑天鹅", "尾部"],
+        ["实现", "连接", "ARR", "范式转换", "推理成本", "成本-能力"],
+        ["现金流", "出清", "分化", "资本纪律", "债务周期"]
+    ]
+
+    private static func conceptSignature(_ text: String) -> Set<Int> {
+        var result: Set<Int> = []
+        for (index, cluster) in conceptClusters.enumerated() where cluster.contains(where: { text.contains($0) }) {
+            result.insert(index)
+        }
+        return result
+    }
+
     private static func isDuplicate(title: String, detail: String, among existing: [Disagreement]) -> Bool {
         let combined = title + " " + detail
+        let newConcepts = conceptSignature(combined)
+        let newTitleConcepts = conceptSignature(title)
         return existing.contains { item in
+            let existingCombined = item.title + " " + item.detail
             let titleSimilarity = similarity(title, item.title)
-            let detailSimilarity = similarity(combined, item.title + " " + item.detail)
-            return titleSimilarity >= 0.72 || detailSimilarity >= 0.62
+            let detailSimilarity = similarity(combined, existingCombined)
+            let existingConcepts = conceptSignature(existingCombined)
+            let sharedConcepts = newConcepts.intersection(existingConcepts).count
+            let titleShared = newTitleConcepts.intersection(conceptSignature(item.title)).count
+            if titleSimilarity >= 0.55 || detailSimilarity >= 0.48 { return true }
+            // 同一组概念主轴 + 字面有一定重合，或标题命中至少 2 个共同概念簇 → 判为同主轴改写
+            return (sharedConcepts >= 2 && detailSimilarity >= 0.26)
+                || (titleShared >= 2 && sharedConcepts >= 1)
         }
     }
 

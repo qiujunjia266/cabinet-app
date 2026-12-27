@@ -136,15 +136,11 @@ enum SpeechActClassifier {
 
         let evidence = extractSentences(content, markers: evidenceMarkers, limit: 3)
         let risks = extractSentences(content, markers: riskMarkers, limit: 2)
-        let direction = conclusionChangeDirection(in: content)
-        let declaresUpdate = direction == .conditional || direction == .flip
-        let updateText = declaresUpdate
-            ? extractSentences(content, markers: conclusionUpdateMarkers, limit: 1).first
-            : nil
         let referenced = referencedTurns(in: content, allTurns: allTurns)
 
-        // 初轮独立分析：自述「最担心的反面情形」属于个人判断，不是对其他成员的质疑或回应
-        if turn.roundIndex == 0 && content.contains("最担心的反面情形") {
+        // 初轮独立分析不存在「相对他人前提的结论变化」：即使文本含「切换为 / 修正为」等词，
+        // 也不得计入结论变化声明，否则初轮会把结论变化计数虚高（如 [T3D16D2] BUG）。
+        if turn.roundIndex == 0 && turn.kind == .analysis {
             return SpeechAct(
                 turnID: turn.id, intent: .analysis, targetScope: .unspecified,
                 mentionedMemberIDs: [], addressedChallengerIDs: [], addressedChallengeIDs: [],
@@ -153,6 +149,12 @@ enum SpeechActClassifier {
                 evidencePoints: evidence, riskPoints: risks, claim: firstClaim(content)
             )
         }
+
+        let direction = conclusionChangeDirection(in: content)
+        let declaresUpdate = direction == .conditional || direction == .flip
+        let updateText = declaresUpdate
+            ? extractSentences(content, markers: conclusionUpdateMarkers, limit: 1).first
+            : nil
 
         let echoOnly = echoChallengeMarkers.contains { head.contains($0) }
         let strongChallenge = strongChallengeMarkers.contains { content.contains($0) }
@@ -290,9 +292,10 @@ enum SpeechActClassifier {
         return result
     }
 
-    /// 兼容 `[Txxxxxx]` 与「正面回应/回应/引用 Txxxxxx」裸短 ID（限定 T + 恰好 6 位十六进制，避免误匹配普通英文词）
+    /// 兼容 `[Txxxxxx]`、`[xxxxxx]`、「正面回应 AEB89E」等漏 T / 5~6 位短 ID：
+    /// 真实发言常漏写 T 或少一位，旧正则只认 T + 恰好 6 位，导致引用与质疑闭环漏记（如 [T070B79] / [T97EC4F]）。
     private static func referencedTurns(in text: String, allTurns: [Turn]) -> [UUID] {
-        let pattern = "\\[T([0-9A-Fa-f]{6})\\]|(?:正面回应|回应|引用|对应|针对)[^。\\n]{0,6}?T([0-9A-Fa-f]{6})(?![0-9A-Fa-f])"
+        let pattern = "\\[T?([0-9A-Fa-f]{5,6})\\]|(?:正面回应|回应|引用|对应|针对)[^。\\n]{0,6}?T?([0-9A-Fa-f]{5,6})(?![0-9A-Fa-f])"
         guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
         let ns = text as NSString
         let matches = regex.matches(in: text, range: NSRange(location: 0, length: ns.length))
@@ -308,7 +311,9 @@ enum SpeechActClassifier {
         let byShort = Dictionary(allTurns.map { (DateFormatting.shortID($0.id), $0.id) }, uniquingKeysWith: { first, _ in first })
         var result: [UUID] = []
         for shortID in shortIDs {
-            if let id = byShort[shortID], !result.contains(id) { result.append(id) }
+            let id = byShort[shortID]
+                ?? (shortID.count == 5 ? byShort.first { $0.key.hasPrefix(shortID) }?.value : nil)
+            if let id, !result.contains(id) { result.append(id) }
         }
         return result
     }

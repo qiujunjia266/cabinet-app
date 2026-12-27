@@ -34,6 +34,7 @@ struct StatusBadge: View {
                 case .repairedJSON: return "修复 JSON"
                 case .sectionFallback: return "章节降级"
                 case .plainTextFallback: return "纯文本降级"
+                case .localDeterministic: return "本地汇总"
                 }
             case .severity(let value):
                 switch value {
@@ -59,7 +60,7 @@ struct StatusBadge: View {
             case .parseStrategy(let value):
                 switch value {
                 case .strictJSON, .fencedJSON, .balancedBraceJSON, .repairedJSON: return Theme.success
-                case .sectionFallback, .plainTextFallback: return Theme.warning
+                case .sectionFallback, .plainTextFallback, .localDeterministic: return Theme.warning
                 }
             case .severity(let value):
                 switch value {
@@ -82,7 +83,11 @@ struct StatusBadge: View {
                 case .failed: return "xmark.octagon.fill"
                 }
             case .phase: return nil
-            case .parseStrategy: return nil
+            case .parseStrategy(let value):
+                switch value {
+                case .localDeterministic: return "deskclock"
+                default: return nil
+                }
             case .severity(let value):
                 switch value {
                 case .high: return "exclamationmark.triangle.fill"

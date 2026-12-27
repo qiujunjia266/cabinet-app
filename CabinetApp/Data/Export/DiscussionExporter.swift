@@ -117,7 +117,7 @@ enum DiscussionExporter {
             disagreements: snapshot.disagreements.map {
                 ExportDocument.ExportDisagreement(
                     title: $0.title,
-                    detail: $0.detail,
+                    detail: sanitizedDetail($0.detail, turns: snapshot.turns),
                     severity: $0.severity.rawValue,
                     positions: $0.positions.map { "\($0.memberName)：\($0.stance)" },
                     relatedTurnIDs: $0.relatedTurnIDs.map { "T\(DateFormatting.shortID($0))" }
@@ -203,8 +203,18 @@ enum DiscussionExporter {
             lines += bulletList(result.reasoningBasis)
             lines += ["", "### 风险与待确认事项", ""]
             lines += bulletList(result.risksAndOpenQuestions)
+            let strategyNote: String
+            switch result.parseStrategy {
+            case .localDeterministic:
+                strategyNote = "本地确定性汇总（主持人汇总服务未返回可解析 JSON，统计以全部发言与质疑闭环账本为准）"
+            case .strictJSON, .fencedJSON, .balancedBraceJSON, .repairedJSON:
+                strategyNote = "主持人 JSON 解析：\(result.parseStrategy.rawValue)"
+            case .sectionFallback, .plainTextFallback:
+                strategyNote = "主持人输出降级解析：\(result.parseStrategy.rawValue)"
+            }
+            lines += ["", "> 解析策略：\(strategyNote)"]
             if let confidence = result.confidence {
-                lines += ["", "置信度：\(String(format: "%.2f", confidence))（解析策略：\(result.parseStrategy.rawValue)）"]
+                lines += ["", "置信度：\(String(format: "%.2f", confidence))"]
             }
             lines.append("")
         }
@@ -235,7 +245,7 @@ enum DiscussionExporter {
             for item in snapshot.disagreements {
                 lines.append("### \(item.title)（\(item.severity.rawValue)，第 \(item.roundIndex) 轮）")
                 lines.append("")
-                lines.append(item.detail)
+                lines.append(sanitizedDetail(item.detail, turns: snapshot.turns))
                 lines.append("")
                 if !item.relatedTurnIDs.isEmpty {
                     lines.append("- 关联发言：\(item.relatedTurnIDs.map { "T\(DateFormatting.shortID($0))" }.joined(separator: "、"))")
@@ -329,5 +339,30 @@ enum DiscussionExporter {
 
     private static func bulletList(_ items: [String]) -> [String] {
         items.isEmpty ? ["（无）"] : items.map { "- \($0)" }
+    }
+
+    /// 导出时校准分歧详情中的时效断言：若被指「尚未正面回应」的质疑实际已有成功回应，
+    /// 不再输出过时指控，避免与质疑闭环账本自相矛盾。
+    private static func sanitizedDetail(_ detail: String, turns: [Turn]) -> String {
+        guard detail.contains("尚未正面回应") else { return detail }
+        let pattern = "[^。；]*尚未正面回应\\s*\\[?T?([0-9A-Fa-f]{5,6})\\]?[^。；]*"
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: detail, range: NSRange(detail.startIndex..<detail.endIndex, in: detail)),
+              let group = Range(match.range(at: 1), in: detail),
+              let range = Range(match.range, in: detail) else { return detail }
+        let shortID = String(detail[group]).uppercased()
+        guard let challenged = turns.first(where: { DateFormatting.shortID($0.id).uppercased() == shortID }) else {
+            return detail
+        }
+        let hasResponse = turns.contains { turn in
+            turn.status == .succeeded
+                && turn.startedAt >= challenged.startedAt
+                && (turn.citedTurnIDs.contains(challenged.id)
+                    || (turn.targetMemberID == challenged.memberID && turn.kind == .response))
+        }
+        guard hasResponse else { return detail }
+        var cleaned = detail
+        cleaned.replaceSubrange(range, with: "（相关质疑已在本场后续发言中正面回应，详见质疑闭环账本）")
+        return cleaned.replacingOccurrences(of: "。。", with: "。")
     }
 }

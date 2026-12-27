@@ -91,4 +91,46 @@ enum JSONRepair {
         let range = NSRange(output.startIndex..<output.endIndex, in: output)
         return regex?.stringByReplacingMatches(in: output, range: range, withTemplate: "$1") ?? output
     }
+
+    /// 补全被 maxTokens 截断的 JSON：去掉尾部未完成的字段/字符串，按栈补齐缺失的 ] 与 }。
+    /// 主持人输出常在长讨论中被截断，本函数使「严格 JSON」之前多一级可解析候选，减少误报「输出未能解析」。
+    static func closeTruncatedJSON(from text: String) -> String? {
+        guard let start = text.firstIndex(where: { $0 == "{" || $0 == "[" }) else { return nil }
+        var body = String(text[start...])
+        var stack: [Character] = []
+        var inString = false
+        var escaped = false
+        for ch in body {
+            if inString {
+                if escaped { escaped = false }
+                else if ch == "\\" { escaped = true }
+                else if ch == "\"" { inString = false }
+                continue
+            }
+            switch ch {
+            case "\"": inString = true
+            case "{": stack.append("}")
+            case "[": stack.append("]")
+            case "}", "]":
+                guard stack.last == ch else { return nil }
+                stack.removeLast()
+            default: break
+            }
+        }
+        guard !stack.isEmpty else { return repaired(body) }
+        if inString { body.append("\"") }
+        while let last = body.last, last.isWhitespace { body.removeLast() }
+        if body.hasSuffix(",") {
+            body.removeLast()
+        } else {
+            let pattern = ",\\s*\"[^\"\\\\]*\"\\s*:\\s*$|\"[^\\\"\\\\]*\"\\s*:\\s*$"
+            if let regex = try? NSRegularExpression(pattern: pattern),
+               let match = regex.firstMatch(in: body, range: NSRange(body.startIndex..<body.endIndex, in: body)),
+               let cut = Range(match.range, in: body) {
+                body = String(body[..<cut.lowerBound])
+            }
+        }
+        for closer in stack.reversed() { body.append(closer) }
+        return repaired(body)
+    }
 }

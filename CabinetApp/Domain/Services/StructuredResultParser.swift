@@ -4,14 +4,25 @@ import Foundation
 enum StructuredResultParser {
     static func parse(_ rawText: String) -> StructuredResult {
         let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        // 本地确定性汇总会把 5 项序列化进 rawText；带哨兵字段时必须保留「本地汇总」标识，
+        // 避免用户点击「重新解析原文」后被误判为「严格 JSON」，掩盖降级事实。
+        if trimmed.contains("\"__cabinetLocalSummary\""),
+           let object = jsonObject(from: trimmed),
+           object["__cabinetLocalSummary"] as? Bool == true,
+           let local = makeResult(from: object, strategy: .localDeterministic, rawText: rawText) {
+            return local
+        }
         let fenced = JSONRepair.fencedJSON(from: rawText)
         let balanced = JSONRepair.balancedBraceJSON(from: rawText)
 
+        let truncated = JSONRepair.closeTruncatedJSON(from: fenced ?? balanced ?? trimmed) ?? ""
         let candidates: [(ParseStrategy, String)] = [
             (.strictJSON, trimmed),
             (.fencedJSON, fenced ?? ""),
             (.balancedBraceJSON, balanced ?? ""),
-            (.repairedJSON, JSONRepair.repaired(balanced ?? fenced ?? trimmed))
+            (.repairedJSON, truncated.isEmpty
+                ? JSONRepair.repaired(balanced ?? fenced ?? trimmed)
+                : truncated)
         ]
         for (strategy, candidate) in candidates {
             guard !candidate.isEmpty, let object = jsonObject(from: candidate),

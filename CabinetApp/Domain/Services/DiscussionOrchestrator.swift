@@ -182,11 +182,38 @@ actor DiscussionOrchestrator {
         guard let defaultProvider = providers.first else {
             throw NetworkError.allMembersFailed(count: 0)
         }
-        let participants = members.filter { $0.isEnabled || $0.id == host.id }
+        let enabled = members.filter { $0.isEnabled || $0.id == host.id }
+        // 预检 API Key：未配置密钥的成员在开局即排除，不再产生「未配置 API Key」失败发言与阻断质疑
+        let excluded = enabled.filter { member in
+            guard let provider = Self.resolveProvider(for: member, providers: providers) else { return true }
+            return !vault.containsSecret(for: provider.keychainAccount)
+        }
+        if !excluded.isEmpty {
+            box.yield(.hostDirective("以下成员因绑定服务未配置 API Key 已自动排除，避免无效发言与质疑阻断：\(excluded.map { $0.name }.joined(separator: "、"))。"))
+        }
+        let participants = enabled.filter { !excluded.contains($0) }
         guard participants.count >= 2 else {
             throw NetworkError.allMembersFailed(count: participants.count)
         }
-        let memberNames = Self.memberNameMap(for: participants)
+        _ = defaultProvider
+
+        // 崩溃/中断后重开同一会话时，严禁从 OrchestrationState() 重跑初轮：
+        // 重跑会把第二轮 16 条 R0 追加进同一会话，导致 4 组重复初轮、结论统计与实际发言脱节、
+        // 质疑账本与结论不一致。改为从持久化快照恢复状态并接续未完成轮次。
+        if let existing = try? await sessionRepository.fetch(id: sessionID), !existing.turns.isEmpty {
+            try await resumeInterruptedSession(
+                sessionID: sessionID,
+                question: question,
+                participants: participants,
+                providers: providers,
+                host: host,
+                config: config,
+                snapshot: existing,
+                box: box
+            )
+            return
+        }
+
         var state = OrchestrationState()
 
         // MARK: 阶段 A：初轮独立分析
@@ -232,9 +259,113 @@ actor DiscussionOrchestrator {
             throw NetworkError.allMembersFailed(count: participants.count)
         }
 
+        try await runInquiryAndSummary(
+            sessionID: sessionID,
+            question: question,
+            participants: participants,
+            providers: providers,
+            host: host,
+            config: config,
+            state: state,
+            startRound: 1,
+            box: box
+        )
+    }
+
+    /// 从持久化快照恢复被中断的讨论：补齐缺失的初轮发言，接续尚未完成的质询轮，再统一汇总。
+    private func resumeInterruptedSession(
+        sessionID: UUID,
+        question: String,
+        participants: [Member],
+        providers: [ProviderConfig],
+        host: Member,
+        config: DiscussionConfig,
+        snapshot: SessionSnapshot,
+        box: StreamBox
+    ) async throws {
+        var state = Self.rebuildState(from: snapshot, participants: participants)
+        box.yield(.hostDirective("检测到上次讨论中断，已从已保存的 \(state.turns.count) 条发言恢复，不重复发起初轮。"))
+
+        let succeededInitialIDs = Set(snapshot.turns.filter {
+            $0.roundIndex == 0 && $0.status == .succeeded
+        }.map { $0.memberID })
+        let missingInitial = participants.filter {
+            !succeededInitialIDs.contains($0.id) && !state.failedMemberIDs.contains($0.id)
+        }
+        if !missingInitial.isEmpty {
+            try await waitIfPaused(sessionID: sessionID)
+            box.yield(.phaseChanged(.initial))
+            try? await writer.updatePhase(.initial, for: sessionID)
+            let outcomes = await withTaskGroup(of: TurnOutcome.self) { group in
+                for member in missingInitial {
+                    group.addTask { [self] in
+                        let provider = Self.resolveProvider(for: member, providers: providers)
+                        return await self.performTurn(
+                            sessionID: sessionID,
+                            member: member,
+                            provider: provider,
+                            question: question,
+                            systemPrompt: MemberPromptBuilder.initialAnalysisPrompt(for: member),
+                            userPrompt: question,
+                            phase: .initial,
+                            roundIndex: 0,
+                            kind: .analysis,
+                            targetMemberID: nil,
+                            citedTurnIDs: [],
+                            config: config,
+                            box: box
+                        )
+                    }
+                }
+                var results: [TurnOutcome] = []
+                for await outcome in group { results.append(outcome) }
+                return results
+            }
+            for outcome in outcomes where outcome.turn.status != .skipped {
+                state.turns.append(outcome.turn)
+                accumulate(usage: &state.usage, turn: outcome.turn)
+                if outcome.turn.status == .failed { state.failedMemberIDs.insert(outcome.turn.memberID) }
+            }
+            try? await writer.updateUsage(state.usage, for: sessionID)
+        }
+
+        guard state.turns.contains(where: { $0.status == .succeeded }) else {
+            try? await writer.finalizeSession(sessionID, result: nil, status: .failed, usage: state.usage)
+            throw NetworkError.allMembersFailed(count: participants.count)
+        }
+        let maxRound = state.turns.map { $0.roundIndex }.max() ?? 0
+        let startRound = max(1, maxRound + 1)
+        try await runInquiryAndSummary(
+            sessionID: sessionID,
+            question: question,
+            participants: participants,
+            providers: providers,
+            host: host,
+            config: config,
+            state: state,
+            startRound: startRound,
+            box: box
+        )
+    }
+
+    /// 阶段 B / B2 / B3 / C：新发起与中断恢复共用，保证汇总口径与持久化发言始终一致。
+    private func runInquiryAndSummary(
+        sessionID: UUID,
+        question: String,
+        participants: [Member],
+        providers: [ProviderConfig],
+        host: Member,
+        config: DiscussionConfig,
+        state initialState: OrchestrationState,
+        startRound: Int,
+        box: StreamBox
+    ) async throws {
+        var state = initialState
+        let memberNames = Self.memberNameMap(for: participants)
+
         // MARK: 阶段 B：多轮质询（含未闭环质疑强制补位）
-        if config.rounds > 0 {
-            for round in 1...config.rounds {
+        if config.rounds > 0 && startRound <= config.rounds {
+            for round in startRound...config.rounds {
                 let result = try await runInquiryRound(
                     sessionID: sessionID,
                     round: round,
@@ -268,7 +399,7 @@ actor DiscussionOrchestrator {
             box.yield(.hostDirective("仍有 \(closingCandidates.count) 条质疑未闭环，追加收尾回应轮要求被质疑者正面作答。"))
             let result = try await runInquiryRound(
                 sessionID: sessionID,
-                round: config.rounds + 1,
+                round: (state.turns.map { $0.roundIndex }.max() ?? max(startRound, config.rounds)) + 1,
                 isClosingRound: true,
                 question: question,
                 participants: participants,
@@ -324,7 +455,36 @@ actor DiscussionOrchestrator {
         } else {
             box.yield(.phaseChanged(.done))
         }
-        _ = defaultProvider
+    }
+
+    /// 从持久化快照重建完整编排状态（与 executeContinuation 保持一致）
+    nonisolated private static func rebuildState(
+        from snapshot: SessionSnapshot,
+        participants: [Member]
+    ) -> OrchestrationState {
+        var state = OrchestrationState()
+        state.turns = snapshot.turns
+        state.disagreements = snapshot.disagreements
+        state.seenDisagreementKeys = Set(snapshot.disagreements.map { "\($0.title)|\($0.detail)" })
+        state.debatedDisagreementIDs = debatedDisagreementIDs(
+            disagreements: state.disagreements,
+            turns: snapshot.turns
+        )
+        state.usage = snapshot.usage
+        let memberNames = memberNameMap(for: participants)
+        let rebuilt = rebuildPendingChallenges(from: snapshot.turns, nameByID: memberNames)
+        state.pendingChallenges = rebuilt.pending
+        state.resolvedChallenges = rebuilt.resolved
+        state.speechActs = rebuilt.speechActs
+        for turn in snapshot.turns where turn.status == .succeeded {
+            state.summonCount[turn.memberID, default: 0] += 1
+            state.lastRole[turn.memberID] = turn.kind == .challenge ? .challenge : .response
+        }
+        for turn in snapshot.turns where turn.status == .failed {
+            state.failedMemberIDs.insert(turn.memberID)
+        }
+        updateBlockedReasons(&state, turns: snapshot.turns, memberNames: memberNames)
+        return state
     }
 
     // MARK: - Shared Summary Stage
@@ -486,11 +646,11 @@ actor DiscussionOrchestrator {
         let hostProvider = Self.resolveProvider(for: host, providers: providers)
         let retryPrompt = hostSystemPrompt
             + "\n\n重要：上一次输出未能解析。只输出 1 条分歧 + 2 条点名（challenge 与 response 各 1），relatedTurnIDs 写 []，positions 只写 2 名成员；"
-            + "memberID / targetMemberID 原样复制白名单 UUID，若记不清就写成员姓名；JSON 必须完整闭合，不写围栏与解释。"
+            + "memberID / targetMemberID 一律写成员姓名；JSON 必须完整闭合，不写围栏与解释。"
         let minimalPrompt = hostSystemPrompt
-            + "\n\n最后一次尝试：只输出最小 JSON：{\"disagreements\":[{\"title\":\"...\",\"detail\":\"...\",\"positions\":[{\"memberID\":\"白名单UUID\",\"memberName\":\"...\",\"stance\":\"...\"},{\"memberID\":\"白名单UUID\",\"memberName\":\"...\",\"stance\":\"...\"}],\"relatedTurnIDs\":[],\"severity\":\"high\"}],"
-            + "\"summons\":[{\"memberID\":\"白名单UUID\",\"mode\":\"challenge\",\"targetMemberID\":\"白名单UUID\",\"aboutDisagreementIndex\":0,\"instruction\":\"质询前提\"},"
-            + "{\"memberID\":\"白名单UUID\",\"mode\":\"response\",\"targetMemberID\":\"白名单UUID\",\"aboutDisagreementIndex\":0,\"instruction\":\"正面回应\"}],\"converged\":false,\"hostNote\":\"\"}"
+            + "\n\n最后一次尝试：只输出最小 JSON：{\"disagreements\":[{\"title\":\"...\",\"detail\":\"...\",\"positions\":[{\"memberID\":\"成员姓名\",\"memberName\":\"成员姓名\",\"stance\":\"...\"},{\"memberID\":\"成员姓名\",\"memberName\":\"成员姓名\",\"stance\":\"...\"}],\"relatedTurnIDs\":[],\"severity\":\"high\"}],"
+            + "\"summons\":[{\"memberID\":\"成员姓名\",\"mode\":\"challenge\",\"targetMemberID\":\"成员姓名\",\"aboutDisagreementIndex\":0,\"instruction\":\"质询前提\"},"
+            + "{\"memberID\":\"成员姓名\",\"mode\":\"response\",\"targetMemberID\":\"成员姓名\",\"aboutDisagreementIndex\":0,\"instruction\":\"正面回应\"}],\"converged\":false,\"hostNote\":\"\"}"
         let attempts: [(prompt: String, temperature: Double, maxTokens: Int)] = [
             (hostSystemPrompt, 0.3, 3072),
             (retryPrompt, 0.1, 2048),
@@ -535,7 +695,8 @@ actor DiscussionOrchestrator {
             eligibleMembers: participants,
             host: host,
             maxSummons: config.maxSummonsPerRound,
-            allowHostSelfSummon: config.allowHostSelfSummon
+            allowHostSelfSummon: config.allowHostSelfSummon,
+            existingDisagreements: state.disagreements
         )
         let validated = validateDirection(
             baseDirection,
@@ -616,6 +777,7 @@ actor DiscussionOrchestrator {
             return RoundExecutionResult(state: state, shouldContinue: true)
         }
 
+        let resolvedBefore = state.resolvedChallenges.count
         let batch = await runSummonBatch(
             sessionID: sessionID,
             round: round,
@@ -632,6 +794,12 @@ actor DiscussionOrchestrator {
         )
         state = batch.state
         let summonOutcomes = batch.outcomes
+        Self.markDebatedDisagreements(&state)
+        let newlyClosed = state.resolvedChallenges.count - resolvedBefore
+        if newlyClosed > 0 || !state.pendingChallenges.isEmpty {
+            let closedText = newlyClosed > 0 ? "本轮实际闭环 \(newlyClosed) 条质疑；" : "本轮未新增质疑闭环；"
+            box.yield(.hostDirective(closedText + "累计仍有 \(state.pendingChallenges.count) 条未闭环质疑。"))
+        }
 
         if uniqueRoundDisagreements.isEmpty {
             state.consecutiveEmptyRounds += 1
@@ -803,34 +971,21 @@ actor DiscussionOrchestrator {
         let providers = (try? await providerRepository.fetchAll()) ?? []
         guard !providers.isEmpty else { throw NetworkError.allMembersFailed(count: 0) }
         let requestedIDs = Set(request.targetMemberIDs)
-        var participants = members.filter { $0.isEnabled || $0.id == host.id || requestedIDs.contains($0.id) }
+        let enabled = members.filter { $0.isEnabled || $0.id == host.id || requestedIDs.contains($0.id) }
+        let excluded = enabled.filter { member in
+            guard let provider = Self.resolveProvider(for: member, providers: providers) else { return true }
+            return !vault.containsSecret(for: provider.keychainAccount)
+        }
+        if !excluded.isEmpty {
+            box.yield(.hostDirective("以下成员因绑定服务未配置 API Key 本轮已排除：\(excluded.map { $0.name }.joined(separator: "、"))。"))
+        }
+        var participants = enabled.filter { !excluded.contains($0) }
         participants.sort { $0.sortOrder < $1.sortOrder }
         guard participants.count >= 2 else { throw NetworkError.allMembersFailed(count: participants.count) }
         let memberNames = Self.memberNameMap(for: participants)
         let lockedIDs = request.targetMemberIDs.filter { memberNames[$0] != nil }
 
-        var state = OrchestrationState()
-        state.turns = snapshot.turns
-        state.disagreements = snapshot.disagreements
-        state.seenDisagreementKeys = Set(snapshot.disagreements.map { "\($0.title)|\($0.detail)" })
-        state.debatedDisagreementIDs = Self.debatedDisagreementIDs(
-            disagreements: state.disagreements,
-            turns: snapshot.turns
-        )
-        state.usage = snapshot.usage
-        let rebuilt = Self.rebuildPendingChallenges(from: snapshot.turns, nameByID: memberNames)
-        state.pendingChallenges = rebuilt.pending
-        state.resolvedChallenges = rebuilt.resolved
-        state.speechActs = rebuilt.speechActs
-        for turn in snapshot.turns where turn.status == .succeeded {
-            state.summonCount[turn.memberID, default: 0] += 1
-            state.lastRole[turn.memberID] = turn.kind == .challenge ? .challenge : .response
-        }
-        // 从历史失败发言重建失败成员集合，并如实标注被阻断的质疑（不静默消失）
-        for turn in snapshot.turns where turn.status == .failed {
-            state.failedMemberIDs.insert(turn.memberID)
-        }
-        Self.updateBlockedReasons(&state, turns: snapshot.turns, memberNames: memberNames)
+        var state = Self.rebuildState(from: snapshot, participants: participants)
         let startRound = (snapshot.turns.map { $0.roundIndex }.max() ?? 0) + 1
         let priorConclusion = Self.formatPriorConclusion(snapshot.result)
         let isClosureRequest = request.outcomeIntent == .closeUnresolved || request.outcomeIntent == .closeSpecific
@@ -1272,7 +1427,8 @@ actor DiscussionOrchestrator {
             eligibleMembers: participants,
             host: host,
             maxSummons: 3,
-            allowHostSelfSummon: true
+            allowHostSelfSummon: true,
+            existingDisagreements: state.disagreements
         )
         var validated = validateDirection(
             base,
@@ -1765,7 +1921,7 @@ actor DiscussionOrchestrator {
         if hasForced {
             updatedDirection.converged = false
             let note = direction.hostNote ?? "主持人阶段小结"
-            updatedDirection.hostNote = note + "（已强制补位未闭环质疑的正面回应）"
+            updatedDirection.hostNote = note + "（已派发未闭环质疑的正面回应指令，闭环以实际发言为准）"
         }
         return ChallengeClosurePlan(
             direction: updatedDirection,
@@ -1907,7 +2063,7 @@ actor DiscussionOrchestrator {
         }
         direction.converged = false
         if !addedTitles.isEmpty {
-            let note = "R\(round) 检测到「\(addedTitles.joined(separator: "；"))」尚未完成交叉质询，已强制安排双方质询与正面回应。"
+            let note = "R\(round) 检测到「\(addedTitles.joined(separator: "；"))」尚未完成交叉质询，已安排双方质询与正面回应（实际闭环以发言结果为准）。"
             direction.hostNote = direction.hostNote.map { "\($0) \(note)" } ?? note
         }
         return ChallengeClosurePlan(
@@ -2018,7 +2174,7 @@ actor DiscussionOrchestrator {
                 requiredResponders: requiredResponders,
                 targetScope: speechAct.targetScope,
                 targetName: targetName,
-                excerpt: excerpt(turn.content, limit: 140)
+                excerpt: cleanExcerpt(turn.content, limit: 140)
             ))
         }
 
@@ -2213,115 +2369,123 @@ actor DiscussionOrchestrator {
             $0.status == .succeeded && !$0.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }
         let initial = succeeded.filter { $0.roundIndex == 0 }
+        let totalChallenges = unresolvedChallenges.count + resolvedChallenges.count
+        let updateCount = succeeded.filter { speechActs[$0.id]?.declaresConclusionUpdate == true }.count
+        let debatedCount = disagreements.filter { debatedDisagreementIDs.contains($0.id) }.count
 
-        // 共识：独立初轮的单方判断不构成共识，只有 ≥2 人立场高度相似才记为共同判断
+        // 共识：独立初轮的单方判断不构成共识，只有 ≥2 人立场高度相似才记为共同判断。
+        // 无共识时如实说明，绝不把「初轮代表性判断（非共识）」塞进「主要共识」栏。
         var consensus: [String] = []
         var clustered: Set<UUID> = []
+        var representative: [Turn] = []
         for turn in initial where !clustered.contains(turn.id) {
             let group = initial.filter { DisagreementHeuristic.similarity($0.content, turn.content) >= 0.35 }
             group.forEach { clustered.insert($0.id) }
             if group.count >= 2 {
-                consensus.append("共同判断（\(group.map { $0.memberName }.joined(separator: "、"))）：\(excerpt(turn.content, limit: 100))")
+                consensus.append("共同判断（\(group.map { $0.memberName }.joined(separator: "、"))）：\(cleanExcerpt(turn.content, limit: 120))")
+            } else {
+                representative.append(turn)
             }
         }
         if consensus.isEmpty {
-            consensus = initial.sorted { $0.content.count > $1.content.count }.prefix(3).map {
-                "初轮代表性判断（非共识，\($0.memberName)）：\(excerpt($0.content, limit: 100))"
-            }
-        }
-        if consensus.isEmpty {
-            consensus = ["本场暂无可用发言，无法归纳共识。"]
+            consensus = initial.isEmpty
+                ? ["本场暂无可用发言，无法归纳共识。"]
+                : ["本场尚无 ≥2 位成员明确支持的共同判断（独立初轮判断不计入共识）；代表性立场见「推理依据」。"]
         }
 
-        // 关键分歧：未闭环质疑优先，其次已识别分歧（语义去重）
+        // 关键分歧：未闭环质疑按主题聚合（最多 2 条），再列已识别分歧（概念簇语义去重，最多 3 条）
         var disagreementLines: [String] = []
-        for challenge in unresolvedChallenges.prefix(4) {
+        for challenge in unresolvedChallenges.sorted(by: { $0.roundIndex > $1.roundIndex }).prefix(2) {
             let tag = challenge.targetScope == .all ? "［对全体］"
                 : (challenge.targetScope == .multiple ? "［多方］" : "")
-            disagreementLines.append("【未闭环质疑 R\(challenge.roundIndex)\(tag)】"
-                + "[T\(DateFormatting.shortID(challenge.turnID))] \(challenge.challengerName) → \(challenge.targetName)：\(challenge.excerpt)")
+            let line = "【未闭环质疑 R\(challenge.roundIndex)\(tag)】"
+                + "[T\(DateFormatting.shortID(challenge.turnID))] \(challenge.challengerName) → \(challenge.targetName)："
+                + cleanExcerpt(challenge.excerpt, limit: 120)
+            if !disagreementLines.contains(where: { DisagreementHeuristic.isSameAxis($0, line) }) {
+                disagreementLines.append(line)
+            }
         }
         for item in disagreements where disagreementLines.count < 5 {
-            let status = debatedDisagreementIDs.contains(item.id) ? "已交叉质询" : "未交叉质询"
-            let line = "【\(item.severity.rawValue)·\(status)】\(item.title)：\(excerpt(item.detail, limit: 130))"
-            let duplicate = disagreementLines.contains { DisagreementHeuristic.similarity($0, line) >= 0.62 }
-            if !duplicate { disagreementLines.append(line) }
+            let status = debatedDisagreementIDs.contains(item.id) ? "已交叉质询" : "待交叉质询"
+            let line = "【\(status)】\(item.title)：\(cleanExcerpt(item.detail, limit: 120))"
+            if !disagreementLines.contains(where: { DisagreementHeuristic.isSameAxis($0, line) }) {
+                disagreementLines.append(line)
+            }
         }
         if disagreementLines.isEmpty { disagreementLines.append("本场未识别到明确分歧。") }
 
-        // 推理依据：取发言中真实出现的「可检验判据 / 证据句」，不再按字数取最长发言
+        // 推理依据：代表性立场（非共识）+ 发言中真实出现的可检验判据，按完整句截断、清除 Markdown
         var basisLines: [String] = []
+        for turn in representative.sorted(by: { $0.content.count > $1.content.count }).prefix(2) {
+            basisLines.append("初轮代表性立场（非共识，\(turn.memberName)）：\(cleanExcerpt(turn.content, limit: 110))")
+        }
         for turn in succeeded.reversed() {
             guard let act = speechActs[turn.id] else { continue }
             for point in act.evidencePoints {
-                let line = "[\(DateFormatting.shortID(turn.id))] \(turn.memberName)(R\(turn.roundIndex))：\(point)"
+                let line = "[\(DateFormatting.shortID(turn.id))] \(turn.memberName)(R\(turn.roundIndex))：\(cleanExcerpt(point, limit: 110))"
                 if !basisLines.contains(line) { basisLines.append(line) }
-                if basisLines.count >= 4 { break }
+                if basisLines.count >= 5 { break }
             }
-            if basisLines.count >= 4 { break }
+            if basisLines.count >= 5 { break }
         }
         if basisLines.isEmpty {
             basisLines = succeeded.filter { $0.content.contains("可检验") || $0.content.contains("判据") }
-                .suffix(4).map { "[\(DateFormatting.shortID($0.id))] \($0.memberName)(R\($0.roundIndex))：\(excerpt($0.content, limit: 130))" }
+                .suffix(4).map { "[\(DateFormatting.shortID($0.id))] \($0.memberName)(R\($0.roundIndex))：\(cleanExcerpt($0.content, limit: 110))" }
         }
         if basisLines.isEmpty { basisLines.append("本场暂无可用于推理依据的成功发言。") }
 
-        // 风险与待确认：未闭环质疑 + 各成员自述反面情形 + 失败成员
+        // 风险与待确认：未闭环质疑清单（指向关键分歧，不重复粘贴全文）+ 成员反面情形 + 失败成员
         var riskLines: [String] = []
-        for challenge in unresolvedChallenges.prefix(4) {
-            riskLines.append("未闭环质疑：R\(challenge.roundIndex) \(challenge.challengerName) → \(challenge.targetName) "
-                + "[T\(DateFormatting.shortID(challenge.turnID))]：\(challenge.excerpt)")
+        if !unresolvedChallenges.isEmpty {
+            let refs = unresolvedChallenges.prefix(4).map {
+                "R\($0.roundIndex) [T\(DateFormatting.shortID($0.turnID))] \($0.challengerName)→\($0.targetName)"
+            }.joined(separator: "；")
+            riskLines.append("未闭环质疑 \(unresolvedChallenges.count) 条（详见「关键分歧」）：\(refs)。")
         }
-        for turn in succeeded.reversed() where riskLines.count < 6 {
+        for turn in succeeded.reversed() where riskLines.count < 5 {
             guard let act = speechActs[turn.id] else { continue }
             for point in act.riskPoints {
-                let line = "[\(DateFormatting.shortID(turn.id))] \(turn.memberName)(R\(turn.roundIndex)) 反面情形：\(point)"
+                let line = "[\(DateFormatting.shortID(turn.id))] \(turn.memberName)(R\(turn.roundIndex)) 反面情形：\(cleanExcerpt(point, limit: 100))"
                 if !riskLines.contains(line) { riskLines.append(line) }
-                if riskLines.count >= 6 { break }
+                if riskLines.count >= 5 { break }
             }
         }
         let failedNames = participants.filter { failedMemberIDs.contains($0.id) }.map { $0.name }
         if !failedNames.isEmpty {
-            riskLines.append("发言失败成员（代表性受限）：\(failedNames.joined(separator: "、"))")
+            riskLines.append("发言失败成员（代表性受限，非回避）：\(failedNames.joined(separator: "、"))")
         }
         if riskLines.isEmpty {
             riskLines.append("主持人汇总服务暂不可用，以上条目仅基于实际发言与分歧记录，建议人工复核未决问题。")
         }
 
-        let totalChallenges = unresolvedChallenges.count + resolvedChallenges.count
-        let updateCount = succeeded.filter { speechActs[$0.id]?.declaresConclusionUpdate == true }.count
-        let changeTexts = succeeded.compactMap { turn -> String? in
-            guard speechActs[turn.id]?.declaresConclusionUpdate == true else { return nil }
-            return speechActs[turn.id]?.conclusionUpdateText.map {
-                "[\(DateFormatting.shortID(turn.id))] \(turn.memberName)(R\(turn.roundIndex))：\(excerpt($0, limit: 110))"
-            }
-        }
+        // 最终结论：先给实质判断与条件，再给一致性统计；绝不把未闭环质疑原文塞进「最终结论」
+        let axisTitle = disagreements.first(where: { debatedDisagreementIDs.contains($0.id) })?.title
+            ?? disagreements.first?.title
         let conclusion: String
         if let priorResult {
-            // 有上一版结论时以「相对上一版：」起笔生成真实增量，不再从最老的分歧行起笔
-            let priorHead = excerpt(priorResult.finalConclusion, limit: 90)
-            var incremental = "相对上一版：「\(priorHead)」"
-            if updateCount > 0 {
-                incremental += "；本轮新增 \(updateCount) 条实质结论变化声明（触发：\(changeTexts.prefix(2).joined(separator: "；"))）"
-            } else {
-                incremental += "；本轮未出现可证实的前提失效或权重翻转证据，主轴维持不变（『结论不翻转』不计入结论变化）"
-            }
-            incremental += "；质疑累计 \(totalChallenges) 条，新闭环 \(resolvedChallenges.count) 条，剩余未闭环 \(unresolvedChallenges.count) 条"
-            if !unresolvedChallenges.isEmpty {
-                incremental += "；未闭环质疑按主题聚合为最多 2 条，见关键分歧项"
-            }
+            let priorHead = cleanExcerpt(priorResult.finalConclusion, limit: 70)
+            var incremental = "相对上一版「\(priorHead)」："
+            incremental += updateCount > 0
+                ? "本轮新增 \(updateCount) 条实质结论变化声明；"
+                : "本轮未出现可证实的前提失效或权重翻转证据，主轴维持不变；"
+            if let axisTitle { incremental += "当前核心争点仍为「\(axisTitle)」；" }
+            incremental += "全场 \(succeeded.count) 条成功发言、\(disagreements.count) 项分歧（\(debatedCount) 项已交叉质询）、"
+                + "\(totalChallenges) 条质疑（已闭环 \(resolvedChallenges.count) 条、未闭环 \(unresolvedChallenges.count) 条）。"
             conclusion = incremental
         } else {
-            var firstSummary = "主持人汇总服务暂不可用，以下为基于实际发言的本地确定性汇总：围绕「\(excerpt(question, limit: 60))」"
-                + "记录了 \(succeeded.count) 条成功发言、\(disagreements.count) 项已识别分歧、"
-                + "\(totalChallenges) 条质疑（已闭环 \(resolvedChallenges.count) 条、未闭环 \(unresolvedChallenges.count) 条），"
-                + "其中 \(updateCount) 条发言明确声明了前提失效后的结论变化。"
-            if let firstDisagreement = disagreementLines.first {
-                firstSummary += " 核心分歧：\(firstDisagreement)"
+            var parts: [String] = ["【本地汇总口径】主持人汇总服务未返回可解析结论，以下结论基于 \(succeeded.count) 条成功发言的实质交锋："]
+            if let axisTitle {
+                parts.append("核心争点是「\(axisTitle)」；")
             } else if let firstConsensus = consensus.first {
-                firstSummary += " 代表性判断：\(firstConsensus)"
+                parts.append("\(firstConsensus)；")
             }
-            conclusion = firstSummary
+            if let firstBasis = basisLines.first(where: { $0.hasPrefix("初轮代表性立场") }) {
+                parts.append("代表性立场：\(firstBasis)；")
+            }
+            parts.append("已交叉质询 \(debatedCount)/\(disagreements.count) 项分歧，"
+                + "质疑 \(totalChallenges) 条（已闭环 \(resolvedChallenges.count) 条、未闭环 \(unresolvedChallenges.count) 条），"
+                + "结论应视为条件性判断，未闭环质疑逐条列于「关键分歧」与「风险与待确认事项」。")
+            conclusion = parts.joined()
         }
 
         let result = StructuredResult(
@@ -2332,19 +2496,41 @@ actor DiscussionOrchestrator {
             risksAndOpenQuestions: riskLines,
             confidence: nil,
             rawText: rawText,
-            parseStrategy: .plainTextFallback
+            parseStrategy: .localDeterministic
         )
         var copy = result
         copy.rawText = localSummaryRawText(result, fallback: rawText)
         return copy
     }
 
-    /// 将本地汇总序列化为严格 5 项 JSON 存入 rawText，保证「本地重新解析原文」不会把有效内容清空
+    /// 清除 Markdown 标记并按完整句截断，避免导出/界面出现「**①核心判断**」与半句「…」
+    nonisolated private static func cleanExcerpt(_ text: String, limit: Int) -> String {
+        var cleaned = text.replacingOccurrences(of: "**", with: "")
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        while cleaned.hasSuffix("…") || cleaned.hasSuffix("...") {
+            cleaned = String(cleaned.dropLast(cleaned.hasSuffix("...") ? 3 : 1))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard cleaned.count > limit else { return cleaned }
+        let head = String(cleaned.prefix(limit))
+        for delimiter in ["。", "；", "！", "？"] {
+            if let cut = head.range(of: delimiter, options: .backwards),
+               cut.lowerBound > head.startIndex {
+                return String(cleaned[..<cut.upperBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        return head.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// 将本地汇总序列化为 5 项 JSON 并带本地汇总哨兵，保证「重新解析原文」不会被误标为「严格 JSON」
     nonisolated private static func localSummaryRawText(
         _ result: StructuredResult,
         fallback: String
     ) -> String {
         let payload: [String: Any] = [
+            "__cabinetLocalSummary": true,
             "finalConclusion": result.finalConclusion,
             "consensus": result.consensus,
             "keyDisagreements": result.keyDisagreements,
@@ -2468,10 +2654,12 @@ actor DiscussionOrchestrator {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let fenced = JSONRepair.fencedJSON(from: text) ?? ""
         let balanced = JSONRepair.balancedBraceJSON(from: text) ?? ""
+        let truncated = JSONRepair.closeTruncatedJSON(from: fenced.isEmpty ? balanced : fenced) ?? ""
         let candidates = [
             trimmed,
             fenced,
             balanced,
+            truncated,
             JSONRepair.repaired(balanced.isEmpty ? (fenced.isEmpty ? trimmed : fenced) : balanced),
             recoveredDirectionJSON(from: trimmed)
         ]
@@ -2573,7 +2761,10 @@ actor DiscussionOrchestrator {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if let uuid = UUID(uuidString: trimmed), members.contains(where: { $0.id == uuid }) { return uuid }
         if let shortID = turnShortID(from: trimmed),
-           let turn = turns.first(where: { DateFormatting.shortID($0.id).uppercased() == shortID }),
+           let turn = turns.first(where: {
+               let candidate = DateFormatting.shortID($0.id).uppercased()
+               return candidate == shortID || (shortID.count == 5 && candidate.hasPrefix(shortID))
+           }),
            members.contains(where: { $0.id == turn.memberID }) {
             return turn.memberID
         }
@@ -2593,11 +2784,14 @@ actor DiscussionOrchestrator {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if let uuid = UUID(uuidString: trimmed) { return uuid }
         guard let shortID = turnShortID(from: trimmed) else { return nil }
-        return turns.first(where: { DateFormatting.shortID($0.id).uppercased() == shortID })?.id
+        return turns.first(where: {
+            let candidate = DateFormatting.shortID($0.id).uppercased()
+            return candidate == shortID || (shortID.count == 5 && candidate.hasPrefix(shortID))
+        })?.id
     }
 
     nonisolated private static func turnShortID(from text: String) -> String? {
-        let pattern = "\\[?T?([0-9A-Fa-f]{6})\\]?"
+        let pattern = "\\[?T?([0-9A-Fa-f]{5,6})\\]?"
         guard let regex = try? NSRegularExpression(pattern: "^\\s*\(pattern)\\s*$"),
               let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
               let range = Range(match.range(at: 1), in: text) else { return nil }

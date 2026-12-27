@@ -7,6 +7,7 @@ enum ParseStrategy: String, Codable, Sendable, Equatable {
     case repairedJSON
     case sectionFallback
     case plainTextFallback
+    case localDeterministic
 }
 
 /// 严格 5 项结构化结论（按交付总监裁定，固定字段集合）

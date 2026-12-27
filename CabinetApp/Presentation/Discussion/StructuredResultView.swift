@@ -14,7 +14,13 @@ struct StructuredResultView: View {
                 StatusBadge(kind: .parseStrategy(result.parseStrategy))
             }
 
-            if result.parseStrategy == .sectionFallback || result.parseStrategy == .plainTextFallback {
+            if result.parseStrategy == .localDeterministic {
+                InfoNotice(
+                    kind: .warning,
+                    title: "本地确定性汇总",
+                    message: "主持人汇总服务未返回可解析 JSON；以下 5 项依据本场实际发言、分歧与质疑闭环账本确定性生成，统计与全部发言一致。"
+                )
+            } else if result.parseStrategy == .sectionFallback || result.parseStrategy == .plainTextFallback {
                 InfoNotice(
                     kind: .warning,
                     title: "已启用降级解析",
