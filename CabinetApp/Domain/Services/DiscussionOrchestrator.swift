@@ -3,6 +3,7 @@ import Foundation
 actor DiscussionOrchestrator {
     private let factory: LLMClientFactory
     private let vault: SecretVaultProviding
+    private var announcedVaultLock = false
     private let writer: any DiscussionWriting
     private let scheduler: RequestScheduler
     private let providerRepository: any ProviderRepository
@@ -183,10 +184,10 @@ actor DiscussionOrchestrator {
             throw NetworkError.allMembersFailed(count: 0)
         }
         let enabled = members.filter { $0.isEnabled || $0.id == host.id }
-        // 预检 API Key：未配置密钥的成员在开局即排除，不再产生「未配置 API Key」失败发言与阻断质疑
+        // 预检 API Key：仅真正「未配置」的成员排除；锁屏暂不可读的成员保留，待解锁后正常发言
         let excluded = enabled.filter { member in
             guard let provider = Self.resolveProvider(for: member, providers: providers) else { return true }
-            return !vault.containsSecret(for: provider.keychainAccount)
+            return vault.availability(for: provider.keychainAccount) == .missing
         }
         if !excluded.isEmpty {
             box.yield(.hostDirective("以下成员因绑定服务未配置 API Key 已自动排除，避免无效发言与质疑阻断：\(excluded.map { $0.name }.joined(separator: "、"))。"))
@@ -974,7 +975,7 @@ actor DiscussionOrchestrator {
         let enabled = members.filter { $0.isEnabled || $0.id == host.id || requestedIDs.contains($0.id) }
         let excluded = enabled.filter { member in
             guard let provider = Self.resolveProvider(for: member, providers: providers) else { return true }
-            return !vault.containsSecret(for: provider.keychainAccount)
+            return vault.availability(for: provider.keychainAccount) == .missing
         }
         if !excluded.isEmpty {
             box.yield(.hostDirective("以下成员因绑定服务未配置 API Key 本轮已排除：\(excluded.map { $0.name }.joined(separator: "、"))。"))
@@ -1640,6 +1641,30 @@ actor DiscussionOrchestrator {
 
     // MARK: - Turn Execution
 
+    /// 锁屏清零内存密钥时暂停在途讨论，等待前台重新解锁；绝不把「锁定」误记为「未配置 API Key」失败发言。
+    private func ensureVaultUnlocked(
+        provider: ProviderConfig?,
+        providerName: String,
+        box: StreamBox
+    ) async throws {
+        guard let provider else {
+            throw NetworkError.missingAPIKey(providerName: providerName)
+        }
+        switch vault.availability(for: provider.keychainAccount) {
+        case .missing:
+            throw NetworkError.missingAPIKey(providerName: provider.name)
+        case .available, .locked:
+            break
+        }
+        if vault.isUnlocked { return }
+        if !announcedVaultLock {
+            announcedVaultLock = true
+            box.yield(.hostDirective("设备锁屏后密钥库已清零，讨论已暂停等待重新解锁；\(provider.name) 的 API Key 仍保存在本机，未丢失。"))
+        }
+        await vault.waitUntilUnlocked()
+        announcedVaultLock = false
+    }
+
     private func performTurn(
         sessionID: UUID,
         member: Member,
@@ -1680,11 +1705,9 @@ actor DiscussionOrchestrator {
         let counter = RetryCounter()
 
         do {
+            try await ensureVaultUnlocked(provider: provider, providerName: "未配置服务", box: box)
             guard let provider else {
                 throw NetworkError.missingAPIKey(providerName: "未配置服务")
-            }
-            guard vault.containsSecret(for: provider.keychainAccount) else {
-                throw NetworkError.missingAPIKey(providerName: provider.name)
             }
             let request = LLMRequest(
                 systemPrompt: systemPrompt,
@@ -1704,9 +1727,16 @@ actor DiscussionOrchestrator {
                 globalMaxConcurrent: config.globalMaxConcurrent,
                 retryAttempts: config.retryAttempts,
                 retryBaseDelay: config.retryBaseDelay,
-                operation: { [clientFactory, provider, request, counter] in
+                operation: { [clientFactory, provider, request, counter, vault] in
                     counter.increment()
-                    let client = try clientFactory.makeClient(for: provider)
+                    let client: any LLMClient
+                    do {
+                        client = try clientFactory.makeClient(for: provider)
+                    } catch NetworkError.vaultLocked {
+                        // 锁屏恰好发生在调度瞬间：等待前台重新解锁后重试，不生成失败发言
+                        await vault.waitUntilUnlocked()
+                        client = try clientFactory.makeClient(for: provider)
+                    }
                     return try await client.complete(request)
                 }
             )
@@ -1766,9 +1796,13 @@ actor DiscussionOrchestrator {
         expectsJSON: Bool
     ) async throws -> String {
         guard let provider else { throw NetworkError.missingAPIKey(providerName: "主持人未配置服务") }
-        guard vault.containsSecret(for: provider.keychainAccount) else {
+        switch vault.availability(for: provider.keychainAccount) {
+        case .missing:
             throw NetworkError.missingAPIKey(providerName: provider.name)
+        case .available, .locked:
+            break
         }
+        if !vault.isUnlocked { await vault.waitUntilUnlocked() }
         let request = LLMRequest(
             systemPrompt: systemPrompt,
             messages: [ChatMessage(role: .user, content: userPrompt)],
@@ -1788,8 +1822,14 @@ actor DiscussionOrchestrator {
                 globalMaxConcurrent: config.globalMaxConcurrent,
                 retryAttempts: config.retryAttempts,
                 retryBaseDelay: config.retryBaseDelay,
-                operation: { [clientFactory, provider, request] in
-                    let client = try clientFactory.makeClient(for: provider)
+                operation: { [clientFactory, provider, request, vault] in
+                    let client: any LLMClient
+                    do {
+                        client = try clientFactory.makeClient(for: provider)
+                    } catch NetworkError.vaultLocked {
+                        await vault.waitUntilUnlocked()
+                        client = try clientFactory.makeClient(for: provider)
+                    }
                     return try await client.complete(request)
                 }
             )
@@ -3015,6 +3055,7 @@ actor DiscussionOrchestrator {
         switch error {
         case .invalidBaseURL: return "invalidBaseURL"
         case .missingAPIKey: return "missingAPIKey"
+        case .vaultLocked: return "vaultLocked"
         case .biometryDenied: return "biometryDenied"
         case .biometryUnavailable: return "biometryUnavailable"
         case .unauthorized: return "unauthorized"

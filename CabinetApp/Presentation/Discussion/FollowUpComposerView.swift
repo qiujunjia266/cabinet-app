@@ -188,6 +188,14 @@ struct FollowUpComposerView: View {
                         InfoNotice(kind: .warning, message: error)
                     }
 
+                    if !membersWithLockedKey.isEmpty {
+                        InfoNotice(
+                            kind: .info,
+                            title: "密钥库已锁定，等待解锁",
+                            message: "部分成员绑定服务的 API Key 仍保存在本机，回到前台验证后自动恢复，不会记为未配置。"
+                        )
+                    }
+
                     if !membersMissingKey.isEmpty {
                         InfoNotice(
                             kind: .warning,
@@ -268,12 +276,20 @@ struct FollowUpComposerView: View {
     }
 
     private var membersMissingKey: [Member] {
+        keyStatusMembers { container.vault.availability(for: $0.keychainAccount) == .missing }
+    }
+
+    private var membersWithLockedKey: [Member] {
+        keyStatusMembers { container.vault.availability(for: $0.keychainAccount) == .locked }
+    }
+
+    private func keyStatusMembers(_ matches: (ProviderConfig) -> Bool) -> [Member] {
         let relevant = (isClosureIntent && selectedMemberIDs.isEmpty)
             ? members
             : members.filter { selectedMemberIDs.contains($0.id) }
         return relevant.filter { member in
             guard let provider = resolvedProvider(for: member) else { return true }
-            return !container.vault.containsSecret(for: provider.keychainAccount)
+            return matches(provider)
         }
     }
 

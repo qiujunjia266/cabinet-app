@@ -76,6 +76,12 @@ struct KeychainService: KeychainStoring, Sendable {
     }
 
     func hasSecret(for account: String) -> Bool {
+        status(for: account) == errSecSuccess
+    }
+
+    /// 返回原始 OSStatus，便于区分 errSecItemNotFound（未配置）与
+    /// errSecInteractionNotAllowed（设备锁屏，kSecAttrAccessibleWhenUnlockedThisDeviceOnly 禁止读取）。
+    func status(for account: String) -> OSStatus {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -83,6 +89,6 @@ struct KeychainService: KeychainStoring, Sendable {
             kSecReturnData as String: false,
             kSecMatchLimit as String: kSecMatchLimitOne
         ]
-        return SecItemCopyMatching(query as CFDictionary, nil) == errSecSuccess
+        return SecItemCopyMatching(query as CFDictionary, nil)
     }
 }

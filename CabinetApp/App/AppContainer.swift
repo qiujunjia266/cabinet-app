@@ -74,11 +74,19 @@ final class AppContainer {
         }
     }
 
-    func unlockVault() async throws {
+    func unlockVault(interactive: Bool = true) async throws {
         let providers = (try? await providerRepository.fetchAll()) ?? []
-        try await auth.evaluate(reason: "验证身份以解锁本机保存的 API Key")
+        if interactive {
+            try await auth.evaluate(reason: "验证身份以解锁本机保存的 API Key")
+        }
         try vault.unlock(accounts: providers.map { $0.keychainAccount })
         lastSecurityMessage = nil
+    }
+
+    /// 回到前台时按用户设置恢复内存密钥：要求重新解锁则弹生物识别，否则静默从钥匙串回填。
+    func restoreVaultOnForeground() async throws {
+        guard !vault.isUnlocked else { return }
+        try await unlockVault(interactive: settings.requireBiometry)
     }
 
     func lockSecrets() {

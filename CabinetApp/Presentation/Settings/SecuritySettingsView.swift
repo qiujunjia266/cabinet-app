@@ -28,7 +28,7 @@ struct SecuritySettingsView: View {
             Section("密钥生命周期") {
                 InfoNotice(
                     kind: .info,
-                    message: "API Key 仅保存在本机钥匙串（WhenUnlockedThisDeviceOnly，不进 iCloud 备份）。讨论期间从内存解锁态读取；退到后台或点击锁库立即清零。"
+                    message: "API Key 仅保存在本机钥匙串（WhenUnlockedThisDeviceOnly，不进 iCloud 备份）。讨论期间从内存解锁态读取；退到后台或锁屏立即清零，回到前台后按上方生物识别设置自动恢复，讨论会暂停等待解锁而不是报「未配置」。"
                 )
                 Button("立即锁库", role: .destructive) {
                     container.lockSecrets()

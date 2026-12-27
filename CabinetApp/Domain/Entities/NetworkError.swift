@@ -3,6 +3,7 @@ import Foundation
 enum NetworkError: Error, Equatable, Sendable, LocalizedError {
     case invalidBaseURL(String)
     case missingAPIKey(providerName: String)
+    case vaultLocked(providerName: String)
     case biometryDenied
     case biometryUnavailable
     case unauthorized(status: Int)
@@ -22,7 +23,7 @@ enum NetworkError: Error, Equatable, Sendable, LocalizedError {
             return true
         case .serverError(let status, _):
             return status >= 500 || status == 429
-        case .invalidBaseURL, .missingAPIKey, .biometryDenied, .biometryUnavailable,
+        case .invalidBaseURL, .missingAPIKey, .vaultLocked, .biometryDenied, .biometryUnavailable,
              .unauthorized, .decodingFailed, .unsupportedProvider, .cancelled,
              .allMembersFailed, .contextOverflow:
             return false
@@ -35,6 +36,8 @@ enum NetworkError: Error, Equatable, Sendable, LocalizedError {
             return "服务地址无效：\(url)"
         case .missingAPIKey(let name):
             return "\(name) 未配置 API Key"
+        case .vaultLocked(let name):
+            return "\(name) 密钥库已锁定，解锁后自动恢复（API Key 未丢失）"
         case .biometryDenied:
             return "生物识别验证未通过"
         case .biometryUnavailable:

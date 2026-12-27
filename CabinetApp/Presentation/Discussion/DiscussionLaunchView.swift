@@ -10,6 +10,7 @@ final class DiscussionLaunchViewModel {
     var members: [Member] = []
     var providers: [ProviderConfig] = []
     var missingKeyProviderNames: [String] = []
+    var lockedKeyProviderNames: [String] = []
     var errorMessage: String?
     var isStarting = false
 
@@ -26,16 +27,24 @@ final class DiscussionLaunchViewModel {
 
     func refreshMissingKeys(container: AppContainer) {
         let defaultProvider = providers.first
-        var result: [String] = []
+        var missing: [String] = []
+        var locked: [String] = []
         var checked = Set<UUID>()
         let relevant = members.filter { selectedMemberIDs.contains($0.id) || $0.id == hostID }
         for member in relevant where checked.insert(member.id).inserted {
             let provider = providers.first { $0.id == member.binding.providerID } ?? defaultProvider
-            if let provider, !container.vault.containsSecret(for: provider.keychainAccount), !result.contains(provider.name) {
-                result.append(provider.name)
+            guard let provider else { continue }
+            switch container.vault.availability(for: provider.keychainAccount) {
+            case .missing:
+                if !missing.contains(provider.name) { missing.append(provider.name) }
+            case .locked:
+                if !locked.contains(provider.name) { locked.append(provider.name) }
+            case .available:
+                break
             }
         }
-        missingKeyProviderNames = result
+        missingKeyProviderNames = missing
+        lockedKeyProviderNames = locked
     }
 
     func start(container: AppContainer, router: AppRouter) async {
@@ -179,6 +188,15 @@ struct DiscussionLaunchView: View {
                         .font(Theme.subheadline)
                 }
                 .surfaceCard()
+
+                let locked = viewModel.lockedKeyProviderNames
+                if !locked.isEmpty {
+                    InfoNotice(
+                        kind: .info,
+                        title: "密钥库已锁定，等待解锁",
+                        message: "\(locked.joined(separator: "、")) 的 API Key 仍保存在本机；回到前台验证后自动恢复，不会记为未配置。"
+                    )
+                }
 
                 let missing = viewModel.missingKeyProviderNames
                 if !missing.isEmpty {

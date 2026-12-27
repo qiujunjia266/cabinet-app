@@ -8,7 +8,7 @@ struct ProviderEditorView: View {
     @State private var draft: ProviderConfig
     @State private var apiKeyInput: String = ""
     @State private var modelsText: String
-    @State private var hasStoredKey = false
+    @State private var keyAvailability: KeyAvailability = .missing
     @State private var errorMessage: String?
     @State private var statusMessage: String?
 
@@ -54,9 +54,12 @@ struct ProviderEditorView: View {
                 SecureField("API Key", text: $apiKeyInput)
                     .autocapitalization(.none)
                     .disableAutocorrection(true)
-                if hasStoredKey {
+                if keyAvailability != .missing {
                     HStack {
-                        StatusBadge(kind: .plain("已保存密钥", Theme.success))
+                        StatusBadge(kind: .plain(
+                            keyAvailability == .locked ? "已保存·待解锁" : "已保存密钥",
+                            Theme.success
+                        ))
                         Spacer()
                         Button("清除密钥", role: .destructive) { deleteKey() }
                             .font(Theme.caption)
@@ -92,7 +95,7 @@ struct ProviderEditorView: View {
             if draft.keychainAccount.isEmpty {
                 draft.keychainAccount = "provider.\(draft.id.uuidString)"
             }
-            hasStoredKey = container.vault.containsSecret(for: draft.keychainAccount)
+            keyAvailability = container.vault.availability(for: draft.keychainAccount)
         }
     }
 
@@ -123,7 +126,7 @@ struct ProviderEditorView: View {
                         for: draft.keychainAccount
                     )
                     apiKeyInput = ""
-                    hasStoredKey = true
+                    keyAvailability = .available
                 }
                 try await container.providerRepository.save(draft)
                 statusMessage = "已保存"
@@ -140,7 +143,7 @@ struct ProviderEditorView: View {
             do {
                 try await container.auth.evaluate(reason: "验证身份后删除本机保存的 API Key")
                 try container.vault.deleteSecret(for: draft.keychainAccount)
-                hasStoredKey = false
+                keyAvailability = .missing
                 statusMessage = "密钥已删除"
             } catch {
                 errorMessage = ErrorMessage.text(for: error)

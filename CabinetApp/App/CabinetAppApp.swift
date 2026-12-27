@@ -87,8 +87,27 @@ struct RootView: View {
             }
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .background {
+            switch phase {
+            case .background:
+                // 锁屏/退后台立即清零内存密钥，安全等级保持不变
                 container.lockSecrets()
+            case .active:
+                // 回到前台必须重新载入内存密钥，否则在途讨论会把「已锁屏」误报为「未配置 API Key」
+                guard !container.vault.isUnlocked else { return }
+                Task {
+                    do {
+                        try await container.restoreVaultOnForeground()
+                        showBiometryGate = false
+                        biometricError = nil
+                    } catch {
+                        if container.settings.requireBiometry {
+                            biometricError = error.localizedDescription
+                            showBiometryGate = true
+                        }
+                    }
+                }
+            default:
+                break
             }
         }
     }

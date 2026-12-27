@@ -3,31 +3,32 @@ import SwiftUI
 struct ProviderListView: View {
     @Environment(AppContainer.self) private var container
     @State private var providers: [ProviderConfig] = []
-    @State private var keyStatus: [String: Bool] = [:]
+    @State private var keyStatus: [String: KeyAvailability] = [:]
     @State private var showNew = false
 
     var body: some View {
         List {
             Section {
                 ForEach(providers) { provider in
-                    let configured = keyStatus[provider.keychainAccount] == true
+                    let availability = keyStatus[provider.keychainAccount] ?? .missing
                     NavigationLink {
                         ProviderEditorView(provider: provider)
                     } label: {
                         HStack(spacing: Theme.spacingTight) {
                             Image(systemName: "server.rack")
                                 .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(configured ? Theme.success : Theme.brand)
+                                .foregroundStyle(availability == .missing ? Theme.brand : Theme.success)
                                 .frame(width: 36, height: 36)
-                                .background((configured ? Theme.success : Theme.brand).opacity(0.12),
+                                .background((availability == .missing ? Theme.brand : Theme.success).opacity(0.12),
                                             in: RoundedRectangle(cornerRadius: Theme.radiusSmall))
                             VStack(alignment: .leading, spacing: 4) {
                                 HStack {
                                     Text(provider.name).font(Theme.subheadline)
                                     Spacer(minLength: 0)
                                     StatusBadge(kind: .plain(
-                                        configured ? "已配置 Key" : "待填 Key",
-                                        configured ? Theme.success : Theme.warning
+                                        availability == .missing ? "待填 Key"
+                                            : (availability == .locked ? "已保存·待解锁" : "已配置 Key"),
+                                        availability == .missing ? Theme.warning : Theme.success
                                     ))
                                 }
                                 Text(provider.baseURLString)
@@ -63,9 +64,9 @@ struct ProviderListView: View {
 
     private func reload() async {
         let loaded = (try? await container.providerRepository.fetchAll()) ?? []
-        var status: [String: Bool] = [:]
+        var status: [String: KeyAvailability] = [:]
         for provider in loaded {
-            status[provider.keychainAccount] = container.vault.containsSecret(for: provider.keychainAccount)
+            status[provider.keychainAccount] = container.vault.availability(for: provider.keychainAccount)
         }
         providers = loaded
         keyStatus = status
