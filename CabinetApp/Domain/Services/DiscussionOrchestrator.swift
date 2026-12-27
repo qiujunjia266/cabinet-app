@@ -1835,8 +1835,9 @@ actor DiscussionOrchestrator {
                 return lhs.roundIndex > rhs.roundIndex
             }
         guard !undebated.isEmpty else { return plan }
-        let participantCap = max(1, participants.count - (config.allowHostSelfSummon ? 0 : 1))
-        let cap = min(max(config.maxSummonsPerRound, 2), participantCap)
+        let summonable = participants.filter { config.allowHostSelfSummon || $0.id != host.id }
+        guard summonable.count >= 2 else { return plan }
+        let cap = min(max(config.maxSummonsPerRound, 2), summonable.count)
         let membersByID = Dictionary(
             participants.map { ($0.id, $0) },
             uniquingKeysWith: { first, _ in first }
@@ -1872,7 +1873,7 @@ actor DiscussionOrchestrator {
             )
             // 质询 + 正面回应成对原子加入，绝不留半对导致「单向发言却算已辩论」
             let additions = debate.filter { !seen.contains($0.memberID) }
-            guard additions.count == debate.count, !additions.isEmpty else { continue }
+            guard debate.count == 2, additions.count == debate.count, !additions.isEmpty else { continue }
             var deficit = direction.summons.count + additions.count - cap
             while deficit > 0 {
                 let slots = zip(direction.summons, closes).map {
@@ -2927,12 +2928,15 @@ private final class StreamBox: @unchecked Sendable {
             return
         }
         self.continuation = continuation
-        // 在锁内回放缓冲事件，防止 finish() 在回放完成前抢先关闭流导致缓冲丢失
-        for event in pending { continuation.yield(event) }
-        pending.removeAll()
+        let buffered = pending
         let error = pendingError
         let done = finished
+        pending.removeAll()
+        pendingError = nil
         mutex.unlock()
+        // 在锁外回放缓冲事件：yield 可能内联恢复 @MainActor 消费端并回调本 box，
+        // 若在锁内回放会造成 NSLock 自锁（watchdog 杀进程）。
+        for event in buffered { continuation.yield(event) }
         if let error {
             continuation.finish(throwing: error)
         } else if done {
