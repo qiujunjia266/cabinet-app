@@ -404,11 +404,18 @@ struct DiscussionLiveView: View {
                     HStack {
                         Text(modeTitle(item.mode)).font(Theme.subheadline)
                         Spacer()
-                        Text("R\(item.startRound)–R\(item.endRound)")
+                        Text(item.startRound == item.endRound
+                             ? "R\(item.startRound)"
+                             : "R\(item.startRound)–R\(item.endRound)")
                             .font(Theme.caption2)
                             .foregroundStyle(Theme.secondaryText)
                     }
-                    if !item.targetMemberNames.isEmpty {
+                    if item.targetMemberNames.count > 3 {
+                        Label("点名：全员参与（\(item.targetMemberNames.count) 位）",
+                              systemImage: "person.crop.circle.badge.checkmark")
+                            .font(Theme.caption2)
+                            .foregroundStyle(Theme.info)
+                    } else if !item.targetMemberNames.isEmpty {
                         Label("点名：\(item.targetMemberNames.joined(separator: "、"))",
                               systemImage: "person.crop.circle.badge.checkmark")
                             .font(Theme.caption2)
@@ -436,7 +443,9 @@ struct DiscussionLiveView: View {
                         Spacer(minLength: 0)
                         StatusBadge(kind: .severity(item.severity))
                     }
-                    Text(item.detail).font(Theme.caption).foregroundStyle(Theme.secondaryText)
+                    Text(PlainLanguageNormalizer.applyGlossary(
+                        PlainLanguageNormalizer.stripInternalMarkers(item.detail)
+                    )).font(Theme.caption).foregroundStyle(Theme.secondaryText)
                 }
                 .surfaceCard(padding: Theme.spacing, radius: Theme.radiusMedium)
             }

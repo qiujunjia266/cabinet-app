@@ -42,8 +42,20 @@ enum DisagreementHeuristic {
         ],
         "policy-industry-direction": [
             "国家政策", "国家战略", "银发经济", "硬科技", "低空经济", "具身智能", "人工智能+"
+        ],
+        "survival-vs-monopoly": [
+            "陌生人持续付费", "生存闭环", "付费闭环", "现金流闭环", "持续付费", "跑通底线",
+            "BEC", "BEC垄断态", "垄断态", "垄断复利", "可复利资产", "投资级", "判定标准", "跑通标准"
         ]
     ]
+    /// R1/R2「跑通标准」两端词表：用于主轴锚定与同成员对去重，避免误并「三指标个体适用性」子轴
+    private static let survivalPoleTerms: [String] = [
+        "陌生人持续付费", "生存闭环", "付费闭环", "现金流闭环", "持续付费", "跑通底线"
+    ]
+    private static let monopolyPoleTerms: [String] = [
+        "BEC", "BEC垄断态", "垄断态", "垄断复利", "可复利资产", "投资级"
+    ]
+    private static let runCriteriaTerms: [String] = ["跑通", "判定标准", "算跑通", "标准之争"]
 
     static func axisIDs(_ text: String) -> Set<String> {
         var ids: Set<String> = []
@@ -61,7 +73,8 @@ enum DisagreementHeuristic {
         let weakContrast = ["不是", "优于", "vs", "VS", "高于", "远低于"]
         let poles: [([String], [String])] = [
             (platformAxisTerms, verticalAxisTerms),
-            (infrastructureAxisTerms, applicationAxisTerms)
+            (infrastructureAxisTerms, applicationAxisTerms),
+            (survivalPoleTerms, monopolyPoleTerms)
         ]
         for (left, right) in poles {
             let lHits = left.filter { text.contains($0) }.count
@@ -347,7 +360,34 @@ enum DisagreementHeuristic {
     static func isSameAxis(_ left: String, _ right: String) -> Bool {
         let a = similarity(left, right)
         let shared = conceptSignature(left).intersection(conceptSignature(right)).count
-        return a >= 0.48 || (shared >= 2 && a >= 0.26)
+        if a >= 0.48 || (shared >= 2 && a >= 0.26) { return true }
+        // 同一规范主轴 + 同一对立成员对 + 同属「跑通标准」争论：仅在确实含成员名的分歧行文本上执行，
+        // 避免误并「三指标个体适用性」等真实独立子轴
+        if let leftPair = memberPairSignature(left), let rightPair = memberPairSignature(right),
+           leftPair == rightPair,
+           !axisIDs(left).intersection(axisIDs(right)).isEmpty,
+           runCriteriaTerms.contains(where: { left.contains($0) }),
+           runCriteriaTerms.contains(where: { right.contains($0) }) {
+            return true
+        }
+        return false
+    }
+
+    /// 从含成员名的分歧行文本中抽取对立成员对签名；无 ≥2 位可识别成员时返回 nil
+    private static func memberPairSignature(_ text: String) -> Set<String>? {
+        let names = PresetMemberCatalog.all.map { $0.name }
+        let presetPair = Set(names.filter { text.contains($0) })
+        if presetPair.count >= 2 { return presetPair }
+        guard let arrow = text.range(of: "→") else { return nil }
+        let leftChunk = String(text[..<arrow.lowerBound])
+        let rightChunk = String(text[arrow.upperBound...])
+        let leftName = leftChunk.components(separatedBy: CharacterSet(charactersIn: "；;：:，,（(")).last?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let rightName = rightChunk.components(separatedBy: CharacterSet(charactersIn: "；;：:，,（(")).first?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard leftName.count >= 2, leftName.count <= 24,
+              rightName.count >= 2, rightName.count <= 24 else { return nil }
+        return Set([leftName, rightName])
     }
 
     /// 判断新分歧草稿是否与既有分歧语义重复，替代「标题|详情」精确字符串去重
@@ -418,6 +458,14 @@ enum DisagreementHeuristic {
                 return true
             }
             if sharedAxis.count >= 2 { return true }
+            // 同一对立成员对 + 同一概念簇 + 双方均围绕「跑通/判定标准」：
+            // R1「跑通判定标准」与 R2「个体跑通标准」属同一主轴换措辞，合并为一条 high 分歧；
+            // 「三指标个体适用性」不含跑通判据，仍作为独立子轴保留。
+            let samePair = !newPair.isEmpty && !oldPair.isEmpty && !newPair.intersection(oldPair).isEmpty
+            let sharedConceptsForRun = !newConcepts.intersection(existingConcepts).isEmpty
+            let bothAboutRunCriteria = runCriteriaTerms.contains { combined.contains($0) }
+                && runCriteriaTerms.contains { oldText.contains($0) }
+            if samePair && sharedConceptsForRun && bothAboutRunCriteria { return true }
             let titleSimilarity = similarity(title, item.title)
             let detailSimilarity = similarity(combined, existingCombined)
             let existingConcepts = conceptSignature(existingCombined)
@@ -441,7 +489,8 @@ enum DisagreementHeuristic {
         sessionID: UUID,
         existing: [Disagreement]
     ) -> [Disagreement] {
-        let topics: [(title: String, keywords: [String], strong: [String])] = [
+        // 上一场宏观讨论的 9 个模板只在宏观议题下启用；新议题绝不注入无关宏观分歧
+        let macroTemplates: [(title: String, keywords: [String], strong: [String])] = [
             ("三信号是滞后确认器还是可行动预警器",
              ["三信号", "滞后", "验尸", "绊线", "预警", "确认器"], ["三信号", "验尸", "绊线"]),
             ("弱复苏众数如何被生产与传播",
@@ -461,6 +510,9 @@ enum DisagreementHeuristic {
             ("肥尾压力测试与弱复苏的主轴分歧",
              ["肥尾", "弱复苏", "跳变", "杠铃", "硬着陆"], ["肥尾", "弱复苏", "跳变"])
         ]
+        let macroGateTerms = ["政策确定性", "国家战略", "国家政策", "债务周期", "出清", "资本纪律",
+                              "弱复苏", "金融层", "实体层", "肥尾", "硬着陆", "政策 put",
+                              "政治阻力", "众数", "古德哈特"]
 
         _ = members
         let challenges = turns.filter { turn in
@@ -470,40 +522,75 @@ enum DisagreementHeuristic {
         guard challenges.count >= 2 else { return [] }
 
         var results: [Disagreement] = []
-        for topic in topics {
-            let matched = challenges.filter { turn in
-                let text = turn.content
-                let hits = topic.keywords.filter { text.contains($0) }.count
-                return hits >= 2 || topic.strong.contains { text.contains($0) }
-            }
-            let uniqueMembers = Set(matched.map { $0.memberID })
-            guard uniqueMembers.count >= 2 else { continue }
-            let selected = Array(matched.prefix(4))
-            let positions = selected.map { turn in
-                DisagreementPosition(
-                    memberID: turn.memberID,
-                    memberName: turn.memberName,
-                    stance: excerpt(speechActs[turn.id]?.claim ?? turn.content, limit: 90)
-                )
-            }
-            let draft = DisagreementDraft(
-                title: topic.title,
-                detail: "由 R\(round) 的 \(uniqueMembers.count) 位成员质询归纳：\(excerpt(selected.first?.content ?? "", limit: 150))",
-                positions: positions,
-                relatedTurnIDs: selected.map { $0.id },
-                severity: uniqueMembers.count >= 3 ? .high : .medium
-            )
-            if isDuplicate(draft, among: existing + results) { continue }
+        func appendDraft(_ draft: DisagreementDraft) {
+            if isDuplicate(draft, among: existing + results) { return }
             results.append(Disagreement(
                 id: UUID(),
                 sessionID: sessionID,
                 roundIndex: round,
                 title: draft.title,
                 detail: draft.detail,
-                positions: positions,
+                positions: draft.positions,
                 relatedTurnIDs: draft.relatedTurnIDs,
                 severity: draft.severity
             ))
+        }
+        func positions(for selected: [Turn]) -> [DisagreementPosition] {
+            selected.map { turn in
+                DisagreementPosition(
+                    memberID: turn.memberID,
+                    memberName: turn.memberName,
+                    stance: excerpt(speechActs[turn.id]?.claim ?? turn.content, limit: 90)
+                )
+            }
+        }
+
+        let macroHits = challenges.filter { turn in macroGateTerms.contains { turn.content.contains($0) } }
+        if macroHits.count >= 2 {
+            for topic in macroTemplates {
+                let matched = challenges.filter { turn in
+                    let text = turn.content
+                    let hits = topic.keywords.filter { text.contains($0) }.count
+                    return hits >= 2 || topic.strong.contains { text.contains($0) }
+                }
+                let uniqueMembers = Set(matched.map { $0.memberID })
+                guard uniqueMembers.count >= 2 else { continue }
+                let selected = Array(matched.prefix(4))
+                appendDraft(DisagreementDraft(
+                    title: topic.title,
+                    detail: "由 R\(round) 的 \(uniqueMembers.count) 位成员质询归纳：\(excerpt(selected.first?.content ?? "", limit: 150))",
+                    positions: positions(for: selected),
+                    relatedTurnIDs: selected.map { $0.id },
+                    severity: uniqueMembers.count >= 3 ? .high : .medium
+                ))
+            }
+        } else {
+            // 非宏观议题：按真实 challenge/mixed 发言的核心断言动态聚类生成候选标题，不套旧模板
+            var clusters: [(title: String, claim: String, turns: [Turn])] = []
+            for turn in challenges {
+                let claim = claimOf(turn.content)
+                guard claim.count >= 10 else { continue }
+                if let index = clusters.firstIndex(where: {
+                    similarity($0.claim, claim) >= 0.30 || topicOverlap($0.claim, claim) >= 2
+                }) {
+                    clusters[index].turns.append(turn)
+                } else {
+                    clusters.append((title: String(claim.prefix(28)).trimmingCharacters(in: .whitespacesAndNewlines),
+                                     claim: claim, turns: [turn]))
+                }
+            }
+            for cluster in clusters {
+                let uniqueMembers = Set(cluster.turns.map { $0.memberID })
+                guard uniqueMembers.count >= 2 else { continue }
+                let selected = Array(cluster.turns.prefix(4))
+                appendDraft(DisagreementDraft(
+                    title: cluster.title,
+                    detail: "由 R\(round) 的 \(uniqueMembers.count) 位成员质询归纳：\(excerpt(cluster.claim, limit: 150))",
+                    positions: positions(for: selected),
+                    relatedTurnIDs: selected.map { $0.id },
+                    severity: uniqueMembers.count >= 3 ? .high : .medium
+                ))
+            }
         }
         return Array(results.prefix(6))
     }

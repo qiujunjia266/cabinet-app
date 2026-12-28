@@ -85,7 +85,11 @@ enum JSONRepair {
             }
         }
 
-        if inString { output.append("\"") }
+        if inString {
+            // 末尾连续反斜杠为奇数时，先补一个反斜杠使其成对，再补闭合引号
+            if oddTrailingBackslashes(output) { output.append("\\") }
+            output.append("\"")
+        }
 
         let regex = try? NSRegularExpression(pattern: ",(\\s*[}\\]])")
         let range = NSRange(output.startIndex..<output.endIndex, in: output)
@@ -118,7 +122,11 @@ enum JSONRepair {
             }
         }
         guard !stack.isEmpty else { return repaired(body) }
-        if inString { body.append("\"") }
+        if inString {
+            // 截断字符串末尾若落在奇数个反斜杠之后，直接补 " 会被当成转义引号导致修复失败
+            if oddTrailingBackslashes(body) { body.append("\\") }
+            body.append("\"")
+        }
         while let last = body.last, last.isWhitespace { body.removeLast() }
         if body.hasSuffix(",") {
             body.removeLast()
@@ -132,5 +140,14 @@ enum JSONRepair {
         }
         for closer in stack.reversed() { body.append(closer) }
         return repaired(body)
+    }
+
+    private static func oddTrailingBackslashes(_ text: String) -> Bool {
+        var count = 0
+        for ch in text.reversed() {
+            guard ch == "\\" else { break }
+            count += 1
+        }
+        return count % 2 == 1
     }
 }

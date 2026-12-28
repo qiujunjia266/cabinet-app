@@ -137,15 +137,20 @@ enum DiscussionExporter {
                     forcedAttempts: entry.forcedAttempts
                 )
             },
-            result: snapshot.result.map {
-                ExportDocument.ExportResult(
-                    finalConclusion: $0.finalConclusion,
-                    consensus: $0.consensus,
-                    keyDisagreements: $0.keyDisagreements,
-                    reasoningBasis: $0.reasoningBasis,
-                    risksAndOpenQuestions: $0.risksAndOpenQuestions,
-                    confidence: $0.confidence,
-                    parseStrategy: $0.parseStrategy.rawValue
+            result: snapshot.result.map { rawResult in
+                // JSON 与 Markdown 五栏共用同一份口语化结果，避免双格式口径漂移
+                let display = PlainLanguageNormalizer.normalize(
+                    rawResult,
+                    memberNames: Array(Set(snapshot.turns.map { $0.memberName }))
+                )
+                return ExportDocument.ExportResult(
+                    finalConclusion: display.finalConclusion,
+                    consensus: display.consensus,
+                    keyDisagreements: display.keyDisagreements,
+                    reasoningBasis: display.reasoningBasis,
+                    risksAndOpenQuestions: display.risksAndOpenQuestions,
+                    confidence: display.confidence,
+                    parseStrategy: display.parseStrategy.rawValue
                 )
             },
             followUps: snapshot.followUps.map {
@@ -187,22 +192,28 @@ enum DiscussionExporter {
             ""
         ]
 
-        if let result = snapshot.result {
+        // 单次分类与五栏归一化：JSON / Markdown 复用同一份 document，避免两处口径漂移
+        let document = makeDocument(from: snapshot)
+        var runtimeMetadata: [String] = []
+        if let result = snapshot.result, let display = document.result {
+            // 面向用户五栏统一展示口语化文本；解析策略、诊断与把握度移入文末运行元数据
             lines += [
                 "## 最终结论",
                 "",
-                result.finalConclusion,
+                display.finalConclusion,
                 "",
                 "### 主要共识",
                 ""
             ]
-            lines += bulletList(result.consensus)
+            lines += bulletList(display.consensus)
             lines += ["", "### 关键分歧", ""]
-            lines += bulletList(result.keyDisagreements)
+            lines += bulletList(display.keyDisagreements)
             lines += ["", "### 推理依据", ""]
-            lines += bulletList(result.reasoningBasis)
+            lines += bulletList(display.reasoningBasis)
             lines += ["", "### 风险与待确认事项", ""]
-            lines += bulletList(result.risksAndOpenQuestions)
+            lines += bulletList(display.risksAndOpenQuestions)
+            lines.append("")
+
             let strategyNote: String
             switch result.parseStrategy {
             case .localDeterministic:
@@ -212,14 +223,13 @@ enum DiscussionExporter {
             case .sectionFallback, .plainTextFallback:
                 strategyNote = "主持人输出降级解析：\(result.parseStrategy.rawValue)"
             }
-            lines += ["", "> 解析策略：\(strategyNote)"]
+            runtimeMetadata.append("> 解析策略：\(strategyNote)")
             if let diagnostics = summaryDiagnostics(from: result.rawText), !diagnostics.isEmpty {
-                lines += ["> 汇总诊断：\(diagnostics)"]
+                runtimeMetadata.append("> 汇总诊断：\(diagnostics)")
             }
             if let confidence = result.confidence {
-                lines += ["", "置信度：\(String(format: "%.2f", confidence))"]
+                runtimeMetadata.append("结论把握度：\(String(format: "%.2f", confidence))")
             }
-            lines.append("")
         }
 
         if !snapshot.followUps.isEmpty {
@@ -231,9 +241,20 @@ enum DiscussionExporter {
                 case .debate: modeName = "指定角色二次辩论"
                 case .challenge: modeName = "指定角色补充质询"
                 }
-                lines.append("### \(modeName)（R\(item.startRound)–R\(item.endRound)，\(DateFormatting.string(from: item.createdAt))）")
+                let roundLabel = item.startRound == item.endRound
+                    ? "R\(item.startRound)"
+                    : "R\(item.startRound)–R\(item.endRound)"
+                lines.append("### \(modeName)（\(roundLabel)，\(DateFormatting.string(from: item.createdAt))）")
                 lines.append("")
-                if !item.targetMemberNames.isEmpty {
+                if item.targetMemberNames.count > 3 {
+                    lines.append("- 点名角色：全员参与（\(item.targetMemberNames.count) 位）")
+                    lines.append("")
+                    lines.append("<details><summary>展开点名明细</summary>")
+                    lines.append("")
+                    lines.append("- \(item.targetMemberNames.joined(separator: "、"))")
+                    lines.append("")
+                    lines.append("</details>")
+                } else if !item.targetMemberNames.isEmpty {
                     lines.append("- 点名角色：\(item.targetMemberNames.joined(separator: "、"))")
                 }
                 if !item.text.isEmpty {
@@ -244,9 +265,15 @@ enum DiscussionExporter {
         }
 
         if !snapshot.disagreements.isEmpty {
-            lines += ["## 分歧记录", ""]
+            lines += ["## 分歧记录", "", "> 编号用于回查『全部发言』", ""]
             for item in snapshot.disagreements {
-                lines.append("### \(item.title)（\(item.severity.rawValue)，第 \(item.roundIndex) 轮）")
+                let severityLabel: String
+                switch item.severity {
+                case .high: severityLabel = "重要分歧"
+                case .medium: severityLabel = "一般分歧"
+                case .low: severityLabel = "次要分歧"
+                }
+                lines.append("### \(item.title)（\(severityLabel)，第 \(item.roundIndex) 轮）")
                 lines.append("")
                 lines.append(sanitizedDetail(item.detail, turns: snapshot.turns))
                 lines.append("")
@@ -255,14 +282,11 @@ enum DiscussionExporter {
                     lines.append("")
                 }
                 for position in item.positions {
-                    lines.append("- \(position.memberName)：\(position.stance)")
+                    lines.append("- \(position.memberName)：\(PlainLanguageNormalizer.stripInternalMarkers(PlainLanguageNormalizer.applyGlossary(position.stance)))")
                 }
                 lines.append("")
             }
         }
-
-        // 单次分类：复用 document 结果，避免主线程二次 classifyAll
-        let document = makeDocument(from: snapshot)
 
         let closedCount = document.closureLedger.filter { $0.isClosed }.count
         let unresolvedCount = document.closureLedger.count - closedCount
@@ -320,6 +344,11 @@ enum DiscussionExporter {
             }
             lines.append("")
         }
+        if !runtimeMetadata.isEmpty {
+            lines += ["## 运行元数据（仅供排查）", ""]
+            lines += runtimeMetadata
+            lines.append("")
+        }
         return lines.joined(separator: "\n")
     }
 
@@ -367,7 +396,9 @@ enum DiscussionExporter {
         cleaned = cleaned.replacingOccurrences(of: "（）", with: "")
             .replacingOccurrences(of: "。。", with: "。")
             .trimmingCharacters(in: CharacterSet(charactersIn: " 。；："))
-        guard cleaned.contains("尚未正面回应") else { return cleaned }
+        guard cleaned.contains("尚未正面回应") else {
+            return PlainLanguageNormalizer.applyGlossary(PlainLanguageNormalizer.stripInternalMarkers(cleaned))
+        }
         let pattern = "[^。；]*尚未正面回应\\s*\\[?T?([0-9A-Fa-f]{5,6})\\]?[^。；]*"
         guard let regex = try? NSRegularExpression(pattern: pattern),
               let match = regex.firstMatch(in: cleaned, range: NSRange(cleaned.startIndex..<cleaned.endIndex, in: cleaned)),
@@ -375,7 +406,7 @@ enum DiscussionExporter {
               let range = Range(match.range, in: cleaned) else { return cleaned }
         let shortID = String(cleaned[group]).uppercased()
         guard let challenged = turns.first(where: { DateFormatting.shortID($0.id).uppercased() == shortID }) else {
-            return cleaned
+            return PlainLanguageNormalizer.applyGlossary(PlainLanguageNormalizer.stripInternalMarkers(cleaned))
         }
         let hasResponse = turns.contains { turn in
             guard turn.status == .succeeded, turn.startedAt >= challenged.startedAt else { return false }
@@ -385,8 +416,12 @@ enum DiscussionExporter {
                 || turn.targetMemberID == challenged.memberID
                 || (turn.citedTurnIDs.contains(challenged.id) && turn.kind == .response)
         }
-        guard hasResponse else { return cleaned }
+        guard hasResponse else {
+            return PlainLanguageNormalizer.applyGlossary(PlainLanguageNormalizer.stripInternalMarkers(cleaned))
+        }
         cleaned.replaceSubrange(range, with: "（相关质疑已在本场后续发言中正面回应，详见质疑闭环账本）")
-        return cleaned.replacingOccurrences(of: "。。", with: "。")
+        return PlainLanguageNormalizer.applyGlossary(
+            PlainLanguageNormalizer.stripInternalMarkers(cleaned.replacingOccurrences(of: "。。", with: "。"))
+        )
     }
 }

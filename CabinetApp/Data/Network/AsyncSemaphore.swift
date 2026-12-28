@@ -3,6 +3,7 @@ import Foundation
 actor AsyncSemaphore {
     private var limit: Int
     private var available: Int
+    private var inFlight = 0
     private var nextWaiterID: UInt64 = 0
     private var waiters: [UInt64: CheckedContinuation<Void, Error>] = [:]
 
@@ -20,23 +21,24 @@ actor AsyncSemaphore {
             try await withCheckedThrowingContinuation { continuation in
                 if available > 0 {
                     available -= 1
+                    inFlight += 1
                     continuation.resume()
                 } else {
                     waiters[id] = continuation
                 }
             }
-        } onCancel: {
-            Task { await self.cancelWaiter(id: id) }
-        }
+        } onCancel: { Task { await self.cancelWaiter(id: id) } }
     }
 
     func signal() {
-        guard let id = waiters.keys.min() else {
-            if available < limit { available += 1 }
+        inFlight = max(0, inFlight - 1)
+        if let id = waiters.keys.min(),
+           let continuation = waiters.removeValue(forKey: id) {
+            inFlight += 1          // 许可直接移交 waiter，inFlight 不净增
+            continuation.resume()
             return
         }
-        let continuation = waiters.removeValue(forKey: id)
-        continuation?.resume()
+        available = min(available + 1, max(0, limit - inFlight))
     }
 
     func cancelWaiter(id: UInt64) {
@@ -47,14 +49,15 @@ actor AsyncSemaphore {
     func updateLimit(_ newLimit: Int) {
         let oldLimit = limit
         limit = max(1, newLimit)
-        if available > limit { available = limit }
-        var free = available + max(0, limit - oldLimit)
-        while free > 0, let id = waiters.keys.min(),
+        let capacity = max(0, limit - inFlight)
+        available = min(max(0, available + max(0, limit - oldLimit)), capacity)
+        while available > 0,
+              let id = waiters.keys.min(),
               let continuation = waiters.removeValue(forKey: id) {
+            available -= 1
+            inFlight += 1
             continuation.resume()
-            free -= 1
         }
-        available = free
     }
 
     func currentLimit() -> Int { limit }

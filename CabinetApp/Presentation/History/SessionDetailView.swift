@@ -81,11 +81,17 @@ struct SessionDetailView: View {
                                         HStack {
                                             Text(modeTitle(item.mode)).font(Theme.subheadline)
                                             Spacer(minLength: 0)
-                                            Text("R\(item.startRound)–R\(item.endRound)")
+                                            Text(item.startRound == item.endRound
+                                                 ? "R\(item.startRound)"
+                                                 : "R\(item.startRound)–R\(item.endRound)")
                                                 .font(Theme.caption2)
                                                 .foregroundStyle(Theme.secondaryText)
                                         }
-                                        if !item.targetMemberNames.isEmpty {
+                                        if item.targetMemberNames.count > 3 {
+                                            Text("点名：全员参与（\(item.targetMemberNames.count) 位）")
+                                                .font(Theme.caption)
+                                                .foregroundStyle(Theme.info)
+                                        } else if !item.targetMemberNames.isEmpty {
                                             Text("点名：\(item.targetMemberNames.joined(separator: "、"))")
                                                 .font(Theme.caption)
                                                 .foregroundStyle(Theme.info)
@@ -109,7 +115,9 @@ struct SessionDetailView: View {
                                             Spacer(minLength: 0)
                                             StatusBadge(kind: .severity(item.severity))
                                         }
-                                        Text(item.detail).font(Theme.caption)
+                                        Text(PlainLanguageNormalizer.applyGlossary(
+                                            PlainLanguageNormalizer.stripInternalMarkers(item.detail)
+                                        )).font(Theme.caption)
                                         ForEach(item.positions, id: \.memberID) { position in
                                             Text("\(position.memberName)：\(position.stance)")
                                                 .font(Theme.caption)

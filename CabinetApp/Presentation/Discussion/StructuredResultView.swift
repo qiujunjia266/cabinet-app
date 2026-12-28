@@ -11,21 +11,16 @@ struct StructuredResultView: View {
             HStack {
                 SectionHeader("结构化结论", systemImage: "doc.text.magnifyingglass")
                 Spacer(minLength: 0)
-                StatusBadge(kind: .parseStrategy(result.parseStrategy))
             }
 
-            if result.parseStrategy == .localDeterministic {
+            if result.parseStrategy == .localDeterministic
+                || result.parseStrategy == .sectionFallback
+                || result.parseStrategy == .plainTextFallback {
                 InfoNotice(
                     kind: .warning,
-                    title: "本地确定性汇总",
-                    message: "主持人汇总服务未返回可解析 JSON；以下 5 项依据本场实际发言、分歧与质疑闭环账本确定性生成，统计与全部发言一致。"
-                )
-            } else if result.parseStrategy == .sectionFallback || result.parseStrategy == .plainTextFallback {
-                InfoNotice(
-                    kind: .warning,
-                    title: "已启用降级解析",
-                    message: "主持人输出不完整或格式异常；原文完整保留，可本地重新解析。",
-                    actionTitle: "本地重新解析原文"
+                    title: "离线汇总",
+                    message: "主持人服务未返回内容，以下根据全部实际发言整理。",
+                    actionTitle: result.parseStrategy == .localDeterministic ? nil : "本地重新解析原文"
                 ) {
                     onReparse(StructuredResultParser.reparseForDisplay(result.rawText))
                 }
@@ -43,7 +38,7 @@ struct StructuredResultView: View {
 
             if let confidence = result.confidence {
                 HStack {
-                    Text("置信度")
+                    Text("结论把握度")
                         .font(Theme.caption2)
                         .foregroundStyle(Theme.secondaryText)
                     Text(String(format: "%.2f", confidence))
@@ -53,11 +48,17 @@ struct StructuredResultView: View {
                 .padding(.horizontal, 4)
             }
 
-            DisclosureGroup("查看原始输出", isExpanded: $showRaw) {
+            DisclosureGroup(isExpanded: $showRaw) {
                 Text(result.rawText)
                     .font(Theme.mono)
                     .textSelection(.enabled)
                     .padding(.top, Theme.spacingTight)
+            } label: {
+                HStack {
+                    Text("查看原始输出")
+                    Spacer(minLength: 0)
+                    StatusBadge(kind: .parseStrategy(result.parseStrategy))
+                }
             }
             .font(Theme.caption)
             .foregroundStyle(Theme.secondaryText)

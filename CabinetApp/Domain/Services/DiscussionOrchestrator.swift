@@ -1,5 +1,325 @@
 import Foundation
 
+/// 面向用户五栏的确定性口语化清洗：只处理展示文本，绝不改 rawText / parseStrategy / confidence，
+/// 保证 __cabinetLocalSummary 哨兵、__summaryDiagnostics 与 StructuredResultParser.parse 保持可用。
+/// 分层纪律：仅用于五栏与分歧详情，追溯区（质疑闭环账本、全部发言、关联发言）永不调用。
+enum PlainLanguageNormalizer {
+    /// 顺序敏感：先剥复合短ID与姓名直连，再剥标签/统计/轮次
+    private static let internalMarkerPatterns: [String] = [
+        "\\[(?:T[0-9A-Fa-f]{6}\\s*/\\s*)*T?[0-9A-Fa-f]{6}\\]",
+        "(?<=\\p{Han})T[0-9A-Fa-f]{5,6}\\b",
+        "\\[多成员R\\d+收敛\\]",
+        "（已闭环\\s*\\d+\\s*条?\\s*/\\s*未闭环\\s*\\d+\\s*条?\\s*）",
+        "（已闭环）",
+        "（未闭环）",
+        "已闭环\\s*\\d+\\s*条\\s*、\\s*未闭环\\s*\\d+\\s*条",
+        "已交叉质询\\s*\\d+\\s*/\\s*\\d+\\s*项分歧",
+        "【已交叉质询】",
+        "【未闭环质疑[^】]*】",
+        "结论修正\\[",
+        "强制补位",
+        "R\\d+(?:\\s*[–\\-~至]\\s*R?\\d+)?"
+    ]
+
+    /// 等价白话词典（长词优先），全部替换保留原数字 token
+    private static let glossary: [(String, String)] = [
+        ("陌生人持续付费的有陌生人愿意持续付钱", "有陌生人愿意持续付钱"),
+        ("BEC认知租垄断态", "形成别人很难抢走的稳定客户与长期优势"),
+        ("BEC垄断态", "形成别人很难抢走的稳定客户与长期优势"),
+        ("BEC/垄断态", "形成别人很难抢走的稳定客户与长期优势"),
+        ("双层框架", "先做到陌生人愿意持续付钱，再追求长期优势"),
+        ("代表性判断，非共识", "只有一位成员这么判断，尚未形成共识"),
+        ("代表性判断（非共识）", "只有一位成员这么判断，尚未形成共识"),
+        ("24月三指标尺", "24 个月后再看复购、获客成本、提价三项指标"),
+        ("24 月三指标尺", "24 个月后再看复购、获客成本、提价三项指标"),
+        ("斜率尺三信号", "早期看三个向好信号"),
+        ("杠铃配置", "一半做稳当的小生意、一半做低成本高回报的尝试"),
+        ("判定公式/三问检验/10个目标陌生人检验", "几条自检方法"),
+        ("10个目标陌生人对号入座检验", "找 10 个目标陌生人试"),
+        ("10个目标陌生人检验", "找 10 个目标陌生人试"),
+        ("CAC下降", "获客成本随时间下降"),
+        ("PMF", "有陌生人愿意持续付钱"),
+        ("生存闭环", "有陌生人愿意持续付钱"),
+        ("垄断态", "形成别人很难抢走的稳定客户与长期优势"),
+        ("BEC", "形成别人很难抢走的稳定客户与长期优势"),
+        ("认知租", "靠长期积累的判断力与信任形成的优势"),
+        ("三指标尺", "过一两年后再看复购、获客成本和提价"),
+        ("斜率尺", "早期向好信号"),
+        ("杠铃", "一半稳当、一半低成本高回报的尝试"),
+        ("all-in", "全力投入"),
+        ("All-in", "全力投入"),
+        ("ALL-IN", "全力投入"),
+        ("多成员", "多位成员"),
+        ("判定公式", "自检写法"),
+        ("三问检验", "三问自检"),
+        ("结论修正", "据此调整判断"),
+        ("CAC", "获客成本")
+    ]
+
+    private static let ledgerPrefixes = [
+        "维持：", "维持:", "新增：", "新增:", "无翻转：", "无翻转:",
+        "相对上一版：", "相对上一版:", "本轮新增"
+    ]
+
+    nonisolated static func normalize(_ result: StructuredResult, memberNames: [String]) -> StructuredResult {
+        // 1) 保守层：逐条剥内部标记，绝不丢语义
+        let conservative = StructuredResult(
+            finalConclusion: stripInternalMarkers(result.finalConclusion),
+            consensus: result.consensus.map { stripInternalMarkers($0) },
+            keyDisagreements: result.keyDisagreements.map { stripInternalMarkers($0) },
+            reasoningBasis: result.reasoningBasis.map { stripInternalMarkers($0) },
+            risksAndOpenQuestions: result.risksAndOpenQuestions.map { stripInternalMarkers($0) },
+            confidence: result.confidence,
+            rawText: result.rawText,
+            parseStrategy: result.parseStrategy
+        )
+
+        // 2) 积极层：剥版本流水账 + 白话词典 + 三段式重组；超长判据子句迁入推理依据，不静默丢弃
+        var cleaned = conservative
+        cleaned.finalConclusion = applyGlossary(stripVersionLedger(conservative.finalConclusion))
+        cleaned.consensus = conservative.consensus.map { applyGlossary(stripVersionLedger($0)) }
+        cleaned.keyDisagreements = conservative.keyDisagreements.map { applyGlossary(stripVersionLedger($0)) }
+        cleaned.reasoningBasis = conservative.reasoningBasis.map { applyGlossary(stripVersionLedger($0)) }
+        cleaned.risksAndOpenQuestions = conservative.risksAndOpenQuestions.map { applyGlossary(stripVersionLedger($0)) }
+        for clause in criterionClauses(from: cleaned.finalConclusion) {
+            guard !cleaned.reasoningBasis.contains(where: { $0.contains(clause) }) else { continue }
+            cleaned.reasoningBasis.append(clause.hasSuffix("。") ? clause : clause + "。")
+        }
+        cleaned.finalConclusion = recomposeIfNeeded(
+            cleaned.finalConclusion,
+            consensus: cleaned.consensus,
+            basis: cleaned.reasoningBasis,
+            risks: cleaned.risksAndOpenQuestions
+        )
+        cleaned.finalConclusion = annotateVerticalContentIfNeeded(cleaned.finalConclusion)
+
+        // 3) 语义不变量：任一不满足则宁可保留少量术语，也不丢真实分歧/证据
+        guard preservesSemantics(conservative, cleaned, memberNames: memberNames),
+              StructuredResultParser.isCredibleSummary(cleaned) else {
+            return conservative
+        }
+        return cleaned
+    }
+
+    /// 仅剥内部标记（分歧详情 UI 复用，不改写术语与判据）
+    nonisolated static func stripInternalMarkers(_ text: String) -> String {
+        var output = text
+        for pattern in internalMarkerPatterns {
+            output = replace(pattern, in: output, with: "")
+        }
+        return output.replacingOccurrences(of: "（已闭环/未闭环）", with: "")
+            .replacingOccurrences(of: "  ", with: " ")
+            .replacingOccurrences(of: "。。", with: "。")
+            .replacingOccurrences(of: "（）", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// 等价白话替换：保留全部数字 token，保留「垂直内容」「微型SaaS」等语义白名单原词
+    nonisolated static func applyGlossary(_ text: String) -> String {
+        var output = text
+        for (term, plain) in glossary {
+            output = output.replacingOccurrences(of: term, with: plain)
+        }
+        return output
+    }
+
+    /// 只剥版本日志连接词与纯流水账分句，保留实质判断与数字门槛
+    nonisolated static func stripVersionLedger(_ text: String) -> String {
+        var output = text
+        // 逐分句剥开头日志连接词（数组逐条文本同样受用）
+        for delimiter in ["\n", "。", "；", ";"] {
+            output = output.components(separatedBy: delimiter).map { segment in
+                var part = segment
+                for prefix in ledgerPrefixes where part.hasPrefix(prefix) {
+                    part = String(part.dropFirst(prefix.count))
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+                return part
+            }.joined(separator: delimiter)
+        }
+        // 纯版本账子句（无数字与判据）整句删除，避免「无翻转」「细则均不变」进入用户区
+        output = output.components(separatedBy: CharacterSet(charactersIn: "。；;"))
+            .filter { segment in
+                let trimmed = segment.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { return false }
+                let pureLedger = ["无翻转", "细则均不变", "结论不翻转", "结论均不变",
+                                  "判据与方向判断均未改动", "无新增未闭环分歧"]
+                guard pureLedger.contains(where: { trimmed.contains($0) }) else { return true }
+                // 含数字、实质门槛或检验方法时保留
+                return trimmed.range(of: "[0-9]|¥|≥|检验|公式|画像|门槛|复购|留存",
+                                     options: .regularExpression) != nil
+            }
+            .joined(separator: "。")
+        output = replace("[；;]\\s*(?:无翻转|细则均不变|结论不翻转)[^。；;]*", in: output, with: "")
+        output = replace("本轮[^。；;]*全部收敛[^。；;]*", in: output, with: "")
+        output = replace("[、，,]\\s*[^、，,。；;]*细则均不变", in: output, with: "")
+        output = output.replacingOccurrences(of: "（全体成员明示结论不翻转）", with: "")
+            .replacingOccurrences(of: "维持单方判断", with: "单方判断")
+            .replacingOccurrences(of: "维持——", with: "——")
+            .replacingOccurrences(of: "维持—", with: "—")
+        output = output.replacingOccurrences(of: "。。", with: "。")
+            .replacingOccurrences(of: "；。", with: "。")
+            .trimmingCharacters(in: CharacterSet(charactersIn: " ；;:："))
+        return output
+    }
+
+    /// 把超长/判据型子句去重迁入推理依据后，按三要素重组为 2~4 个空行分隔的自然段
+    nonisolated static func recomposeIfNeeded(
+        _ text: String,
+        consensus: [String],
+        basis: [String],
+        risks: [String]
+    ) -> String {
+        let clauses = text.components(separatedBy: CharacterSet(charactersIn: "。；;"))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let paragraphs = text.components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        if cjkCount(text) <= 350,
+           (2...6).contains(paragraphs.count),
+           paragraphs.allSatisfy({ cjkCount($0) <= 120 }),
+           !startsWithVersionLedger(text) {
+            return text
+        }
+        guard !clauses.isEmpty else { return text }
+
+        let answer = "直接回答：" + stripLeadingLedger(clauses[0])
+        let strongActionTokens = ["第一步", "先做", "0-3月", "0-3 月", "3-6月", "3-6 月", "30天", "30 天",
+                                  "单平台打透", "最容易验证"]
+        let weakActionTokens = ["10 个", "10个", "收钱", "付费"]
+        let framingMarkers = ["维持", "顶线", "底线", "=跑通", "独立收敛", "人群垂直而非话题垂直",
+                              "先做到陌生人愿意持续付钱，再追求长期优势"]
+        func findAction(in pool: [String], tokens: [String]) -> String? {
+            for raw in pool {
+                for piece in raw.components(separatedBy: CharacterSet(charactersIn: "。；;")) {
+                    let candidate = stripLeadingLedger(piece.trimmingCharacters(in: .whitespacesAndNewlines))
+                    guard candidate.count >= 8,
+                          !containsThresholdEnumeration(candidate),
+                          !framingMarkers.contains(where: { candidate.contains($0) }),
+                          tokens.contains(where: { candidate.contains($0) }) else { continue }
+                    return fitParagraph(candidate)
+                }
+            }
+            return nil
+        }
+        let actionPool = consensus + Array(clauses.dropFirst()) + basis
+        let action = findAction(in: actionPool, tokens: strongActionTokens)
+            ?? findAction(in: actionPool, tokens: weakActionTokens)
+        var parts: [String] = [fitParagraph(answer)]
+        if let action { parts.append("现在可以先这样做：" + action) }
+        if let open = qualitativeOpenQuestion(from: risks) { parts.append(open) }
+        return parts.joined(separator: "\n\n")
+    }
+
+    /// 只抽「无数字、无阈值枚举」的定性句；数值枚举留在 risksAndOpenQuestions
+    nonisolated static func qualitativeOpenQuestion(from risks: [String]) -> String? {
+        let keywords = ["未统一", "冲突", "不确定", "尚未", "未实证", "风险", "缺实证", "待验证"]
+        for raw in risks {
+            let line = raw.trimmingCharacters(in: CharacterSet(charactersIn: "- "))
+            let head = line.components(separatedBy: "：").first ?? line
+            let lastClause = line.components(separatedBy: "；").last ?? line
+            let tail = lastClause.components(separatedBy: "，").last ?? ""
+            var parts = [head]
+            if !tail.isEmpty, tail.range(of: #"\d"#, options: .regularExpression) == nil {
+                parts.append(tail.trimmingCharacters(in: CharacterSet(charactersIn: "。；")))
+            }
+            let sentence = (parts.joined(separator: "，") + "。")
+                .replacingOccurrences(of: "。。", with: "。")
+            guard sentence.range(of: #"\d|≥|¥|＜|<|>"#, options: .regularExpression) == nil,
+                  sentence.range(of: #"BEC|PMF|CAC|all-in|杠铃|斜率尺|三指标尺|认知租|垄断态|生存闭环|双层框架"#, options: [.regularExpression, .caseInsensitive]) == nil,
+                  keywords.contains(where: { sentence.contains($0) }),
+                  cjkCount(sentence) <= 100 else { continue }
+            return "还不确定的是：" + sentence
+        }
+        return nil
+    }
+
+    /// 语义不变量：成员归属、语义数字集合不缩小、分歧条数与风险栏不丢失
+    nonisolated private static func preservesSemantics(
+        _ before: StructuredResult,
+        _ after: StructuredResult,
+        memberNames: [String]
+    ) -> Bool {
+        let beforeText = joinedFields(before)
+        let afterText = joinedFields(after)
+        for name in memberNames where beforeText.contains(name) {
+            guard afterText.contains(name) else { return false }
+        }
+        guard numberTokens(afterText).isSuperset(of: numberTokens(beforeText)) else { return false }
+        guard after.keyDisagreements.count >= before.keyDisagreements.count - 1 else { return false }
+        return !after.risksAndOpenQuestions.isEmpty
+    }
+
+    nonisolated private static func joinedFields(_ result: StructuredResult) -> String {
+        ([result.finalConclusion] + result.consensus + result.keyDisagreements
+            + result.reasoningBasis + result.risksAndOpenQuestions).joined(separator: "\n")
+    }
+
+    nonisolated private static func numberTokens(_ text: String) -> Set<String> {
+        guard let regex = try? NSRegularExpression(pattern: "[0-9]+(?:\\.[0-9]+)?") else { return [] }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        return Set(regex.matches(in: text, range: range).compactMap { match in
+            Range(match.range, in: text).map { String(text[$0]) }
+        })
+    }
+
+    nonisolated private static func criterionClauses(from text: String) -> [String] {
+        text.components(separatedBy: CharacterSet(charactersIn: "。；;"))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { clause in
+                guard clause.count >= 8 else { return false }
+                return clause.range(of: #"[0-9]|¥|≥|检验|判据|公式|画像|门槛|复购|留存"#,
+                                    options: .regularExpression) != nil
+            }
+    }
+
+    nonisolated private static func containsThresholdEnumeration(_ text: String) -> Bool {
+        let patterns = ["≥1000", "≥3个", "¥299-999", "≥99元/月", "≥80%", "10个目标陌生人"]
+        return patterns.filter { text.contains($0) }.count >= 2
+    }
+
+    nonisolated private static func startsWithVersionLedger(_ text: String) -> Bool {
+        ledgerPrefixes.contains { text.hasPrefix($0) }
+            || text.contains("无翻转：") || text.contains("细则均不变")
+    }
+
+    nonisolated private static func stripLeadingLedger(_ text: String) -> String {
+        var output = text
+        for prefix in ledgerPrefixes where output.hasPrefix(prefix) {
+            output = String(output.dropFirst(prefix.count))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return output
+    }
+
+    nonisolated private static func fitParagraph(_ text: String) -> String {
+        guard cjkCount(text) > 120 else { return text }
+        var result = ""
+        for piece in text.components(separatedBy: "，") {
+            let candidate = result.isEmpty ? piece : result + "，" + piece
+            if cjkCount(candidate) > 120 { break }
+            result = candidate
+        }
+        return result.isEmpty ? String(text.prefix(100)) : result
+    }
+
+    nonisolated private static func annotateVerticalContentIfNeeded(_ text: String) -> String {
+        guard text.contains("垂直内容"), !text.contains("垂直内容（") else { return text }
+        return text.replacingOccurrences(of: "垂直内容", with: "垂直内容（只讲给某一类具体人群听的内容）", count: 1)
+    }
+
+    nonisolated private static func cjkCount(_ text: String) -> Int {
+        text.unicodeScalars.filter { $0.value >= 0x4E00 && $0.value <= 0x9FFF }.count
+    }
+
+    nonisolated private static func replace(_ pattern: String, in text: String, with template: String) -> String {
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return text }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        return regex.stringByReplacingMatches(in: text, range: range, withTemplate: template)
+    }
+}
+
 actor DiscussionOrchestrator {
     private let factory: LLMClientFactory
     private let vault: SecretVaultProviding
@@ -572,7 +892,7 @@ actor DiscussionOrchestrator {
             priorConclusion: "",
             closureStats: ""
         )
-        let compactExtra = "\n\n重要：上一次输出未能解析或不完整。请直接输出简短、完整、可解析的 JSON 对象，5 项字段全部给出，每项最多 2 条、每条不超过 60 字，不要 Markdown 围栏或额外说明。"
+        let compactExtra = "\n\n重要：上一次输出未能解析或不完整。请直接输出简短、完整、可解析的 JSON 对象，5 项全部给出；用大白话，不写 [T短ID]、R轮次、BEC/PMF/CAC/all-in 等内部术语，不写维持/新增/无翻转/闭环统计。"
         let sectionPrompt = """
         你是汇总人。按下面五个标题，依次写出本场讨论的结论，直接从「## 最终结论」开始：
         ## 最终结论
@@ -580,7 +900,7 @@ actor DiscussionOrchestrator {
         ## 关键分歧
         ## 推理依据
         ## 风险与待确认事项
-        每节 1–2 条，每条一句话，只写讨论中出现的判断与依据。
+        每节 1–2 条，每条一句话，只写讨论中出现的判断与依据。用普通人看得懂的大白话，不写编号、轮次、闭环统计、维持/新增/无翻转或内部术语。
         """
         let attempts: [(budget: Int, systemPrompt: String, temperature: Double, maxTokens: Int, expectsJSON: Bool)] = [
             (summaryBudget, baseSystemPrompt, 0.2, 4096, true),
@@ -653,13 +973,19 @@ actor DiscussionOrchestrator {
                         rescueText = retry
                         let rescueParsed = StructuredResultParser.parse(retry)
                         if Self.isUsableSummary(rescueParsed) {
-                            summaryResult = Self.normalizeUsableSummary(rescueParsed)
+                            summaryResult = Self.normalizeUsableSummary(
+                                rescueParsed,
+                                memberNames: participants.map { $0.name }
+                            )
                             break
                         }
                     }
                 }
                 if Self.isUsableSummary(parsed) {
-                    summaryResult = Self.normalizeUsableSummary(parsed)
+                    summaryResult = Self.normalizeUsableSummary(
+                        parsed,
+                        memberNames: participants.map { $0.name }
+                    )
                     break
                 }
                 let previewText = rescueText ?? text
@@ -2724,8 +3050,11 @@ actor DiscussionOrchestrator {
         return filled >= 3 && StructuredResultParser.isCredibleSummary(result)
     }
 
-    /// 为主持人 JSON 中留空的数组补一条如实说明，不编造共识或分歧。
-    nonisolated private static func normalizeUsableSummary(_ result: StructuredResult) -> StructuredResult {
+    /// 为主持人 JSON 中留空的数组补一条如实说明，不编造共识或分歧；落盘前统一做面向用户五栏口语化。
+    nonisolated private static func normalizeUsableSummary(
+        _ result: StructuredResult,
+        memberNames: [String]
+    ) -> StructuredResult {
         var copy = result
         if copy.consensus.isEmpty {
             copy.consensus = ["本场尚无 ≥2 位成员明确支持的共同判断（独立初轮判断不计入共识）；代表性立场见「推理依据」。"]
@@ -2733,7 +3062,7 @@ actor DiscussionOrchestrator {
         if copy.keyDisagreements.isEmpty { copy.keyDisagreements = ["本场未识别到需单列的关键分歧。"] }
         if copy.reasoningBasis.isEmpty { copy.reasoningBasis = ["主持人汇总未单列可检验依据，详见「全部发言」。"] }
         if copy.risksAndOpenQuestions.isEmpty { copy.risksAndOpenQuestions = ["主持人汇总未单列风险项，详见「质疑闭环账本」。"] }
-        return copy
+        return PlainLanguageNormalizer.normalize(copy, memberNames: memberNames)
     }
 
     nonisolated private static func buildSummaryUserPrompt(
@@ -2772,7 +3101,9 @@ actor DiscussionOrchestrator {
         let failedBlock = failedSummary.isEmpty ? "" : "\n\n以下成员未能发言，不得替他们编造观点，仅可在风险项中说明代表性受限：\n\(failedSummary)\n"
         return """
         原始问题：\(question)\(followUpBlock)\(failedBlock)
-        上一版结论：
+
+        以下为内部核对信息（仅供你判断来源与冲突，严禁写进输出）：
+        上一版结论（只作背景，不得复述成维持/新增清单）：
         \(priorBlock)
 
         质疑闭环统计：\(closureStats)
@@ -2780,16 +3111,15 @@ actor DiscussionOrchestrator {
         已识别分歧：
         \(disagreementBlock)
 
-        未被回应的质疑清单（按主题聚合成最多 2 条写入 keyDisagreements 或 risksAndOpenQuestions，不得假装已解决）：
+        未被回应的质疑清单（按主题聚合成最多 2 条写入 keyDisagreements 或 risksAndOpenQuestions，
+        写明双方立场与是否已得到正面回应，不写统计数字与编号，不得假装已解决）：
         \(unresolvedBlock)
 
         全部发言记录（首轮 + 结论变化句 + 最近轮，节选）：
         \(transcript)
 
-        把相对上一版的维持 / 修正或翻转（附触发 [T短ID] 与成员）/ 新增 / 删除合并写进最终结论一段话；
-        不新增字段、不输出对照表；未闭环质疑按主题聚合成最多 2 条并写明已闭环与未闭环数量；
-        『结论不翻转』及条件性证伪线不计入实质结论变化。
-        请严格按系统提示中的 5 项 JSON Schema 输出一个完整闭合的对象，不要解释文字。
+        请严格按系统提示中的 5 项 JSON Schema 输出一个完整闭合的对象，不要解释文字；
+        5 项一律用普通人看得懂的大白话，每条一句话，禁止编号、轮次、闭环统计、版本流水账与未解释术语。
         """
     }
 
@@ -2857,15 +3187,6 @@ actor DiscussionOrchestrator {
             $0.status == .succeeded && !$0.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }
         let initial = succeeded.filter { $0.roundIndex == 0 }
-        let totalChallenges = unresolvedChallenges.count + resolvedChallenges.count
-        // 仅统计本轮口径内的实质结论变化（无条件翻转 / 条件性修正），且结论文案中的 N 与本值严格相等
-        let updateCount = succeeded.filter { turn in
-            guard turn.roundIndex >= updateSinceRound else { return false }
-            let direction = speechActs[turn.id]?.conclusionChangeDirection
-            return direction == .flip || direction == .conditional
-        }.count
-        let debatedCount = disagreements.filter { debatedDisagreementIDs.contains($0.id) }.count
-
         // 共识：按核心判断段的主题簇与字面相似度聚类；主轴两端对立立场保留为代表性立场，不当作共识归并。
         // 无 ≥2 人支持时才如实输出「尚无共同判断」。
         let initialCores = Dictionary(uniqueKeysWithValues: initial.map { ($0.id, coreJudgement(of: $0.content)) })
@@ -3056,34 +3377,41 @@ actor DiscussionOrchestrator {
             riskLines.append("主持人汇总服务暂不可用，以上条目仅基于实际发言与分歧记录，建议人工复核未决问题。")
         }
 
-        // 最终结论：先给实质判断与条件，再给一致性统计；绝不把未闭环质疑原文塞进「最终结论」
+        // 最终结论：三段大白话（直接回答 / 第一步 / 还不确定），不拼元统计与版本流水账
         let axisTitle = disagreements.first(where: { debatedDisagreementIDs.contains($0.id) })?.title
             ?? disagreements.first?.title
         let conclusion: String
         if let priorResult {
-            let priorHead = Self.corePriorConclusion(priorResult.finalConclusion)
-            var incremental = "相对上一版「\(priorHead)」："
-            incremental += updateCount > 0
-                ? "本轮新增 \(updateCount) 条实质结论变化声明；"
-                : "本轮未出现可证实的前提失效或权重翻转证据，主轴维持不变；"
-            if let axisTitle { incremental += "当前核心争点仍为「\(axisTitle)」；" }
-            incremental += "全场 \(succeeded.count) 条成功发言、\(disagreements.count) 项分歧（\(debatedCount) 项已交叉质询）、"
-                + "\(totalChallenges) 条质疑（已闭环 \(resolvedChallenges.count) 条、未闭环 \(unresolvedChallenges.count) 条）。"
-            conclusion = incremental
+            let priorHead = PlainLanguageNormalizer.stripInternalMarkers(
+                PlainLanguageNormalizer.applyGlossary(Self.corePriorConclusion(priorResult.finalConclusion))
+            )
+            let firstStep = PlainLanguageNormalizer.stripInternalMarkers(
+                PlainLanguageNormalizer.applyGlossary(
+                    consensusLines.first(where: { $0.contains("0-3月") || $0.contains("先") || $0.contains("第一步") })
+                        ?? basisLines.first ?? ""
+                )
+            )
+            let stepLine = firstStep.isEmpty ? "本场成员尚未形成一致的第一步" : "可以先从这件事做起：\(firstStep)"
+            let openLine = PlainLanguageNormalizer.qualitativeOpenQuestion(from: riskLines)
+                ?? "还不确定的是：仍有待验证的前提，需自己用真实数据校准。"
+            conclusion = [
+                "围绕本场分歧，主要判断仍是「\(priorHead)」",
+                stepLine,
+                openLine
+            ].joined(separator: "\n\n")
         } else {
-            var parts: [String] = ["【本地汇总口径】主持人汇总服务未返回可解析结论，以下结论基于 \(succeeded.count) 条成功发言的实质交锋："]
-            if let axisTitle {
-                parts.append("核心争点是「\(axisTitle)」；")
-            } else if let firstConsensus = consensusLines.first {
-                parts.append("\(firstConsensus)；")
-            }
-            if let firstBasis = basisLines.first(where: { $0.contains("初轮代表性立场") }) {
-                parts.append("代表性立场：\(firstBasis)；")
-            }
-            parts.append("已交叉质询 \(debatedCount)/\(disagreements.count) 项分歧，"
-                + "质疑 \(totalChallenges) 条（已闭环 \(resolvedChallenges.count) 条、未闭环 \(unresolvedChallenges.count) 条），"
-                + "结论应视为条件性判断，未闭环质疑逐条列于「关键分歧」与「风险与待确认事项」。")
-            conclusion = parts.joined()
+            let firstConsensus = consensusLines.first.map {
+                PlainLanguageNormalizer.stripInternalMarkers(PlainLanguageNormalizer.applyGlossary($0))
+            } ?? "本场成员尚未形成明确共识"
+            let focus = axisTitle.map { "争论焦点是「\(PlainLanguageNormalizer.stripInternalMarkers($0))」" }
+                ?? "争论焦点见「关键分歧」"
+            let openLine = PlainLanguageNormalizer.qualitativeOpenQuestion(from: riskLines)
+                ?? "还不确定的是：仍有待验证的前提，需自己用真实数据校准。"
+            conclusion = [
+                "大家比较一致的看法是：\(firstConsensus)",
+                focus,
+                "可以先从最容易验证的一步开始；\(openLine)"
+            ].joined(separator: "\n\n")
         }
 
         let result = StructuredResult(
@@ -3096,7 +3424,12 @@ actor DiscussionOrchestrator {
             rawText: rawText,
             parseStrategy: .localDeterministic
         )
-        var copy = result
+        let normalized = PlainLanguageNormalizer.normalize(
+            result,
+            memberNames: participants.map { $0.name }
+        )
+        var copy = normalized
+        // 哨兵字段保持不变：诊断与解析仍依赖归一化前的 rawText 负载结构
         copy.rawText = localSummaryRawText(result, diagnostics: diagnostics, fallback: rawText)
         return copy
     }
@@ -3139,6 +3472,25 @@ actor DiscussionOrchestrator {
         }
         if current.count > maxChars { head.append("…") }
         return head.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// 按完整句截断中文（句末标点优先，其次逗号/顿号/冒号），绝不把半句塞进提示词
+    nonisolated private static func sentenceBoundedPrefix(_ text: String, limit: Int) -> String {
+        guard text.count > limit else { return text }
+        let head = String(text.prefix(limit))
+        for delimiter in ["。", "；", "！", "？"] {
+            if let cut = head.range(of: delimiter, options: .backwards),
+               cut.lowerBound > head.startIndex {
+                return String(text[..<cut.upperBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        for delimiter in ["，", "、", "："] {
+            if let cut = head.range(of: delimiter, options: .backwards),
+               cut.lowerBound > head.startIndex {
+                return String(text[..<cut.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        return String(text[..<head.endIndex]).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     /// 清除 Markdown 标记并按完整句截断，避免导出/界面出现「**①核心判断**」与半句「…」
@@ -3481,7 +3833,7 @@ actor DiscussionOrchestrator {
         // 第一层：R0 每人 160 字，总占用不超过 35%
         var selectedInitial: [String] = []
         for turn in turns where turn.roundIndex == 0 && turn.status == .succeeded {
-            let body = String(turn.content.prefix(160))
+            let body = Self.sentenceBoundedPrefix(turn.content, limit: 160)
             let line = "[T\(DateFormatting.shortID(turn.id))] \(turn.memberName)(R0/analysis)：\(body)"
             let lineCost = line.count + 1
             guard used + lineCost <= initialCap, used + lineCost <= maxChars else { continue }
@@ -3504,7 +3856,7 @@ actor DiscussionOrchestrator {
                 return lhs.id.uuidString < rhs.id.uuidString
             }
         for turn in changeTurns where !usedTurnIDs.contains(turn.id) {
-            let body = String(turn.content.prefix(300))
+            let body = Self.sentenceBoundedPrefix(turn.content, limit: 300)
             let line = "[T\(DateFormatting.shortID(turn.id))] \(turn.memberName)(R\(turn.roundIndex)/\(turn.kind.rawValue))：\(body)"
             let lineCost = line.count + 1
             guard changeUsed + lineCost <= changeCap, used + lineCost <= maxChars else { continue }
@@ -3518,7 +3870,7 @@ actor DiscussionOrchestrator {
         var selectedRecent: [String] = []
         for turn in turns.filter({ $0.roundIndex > 0 && $0.status == .succeeded }).reversed() {
             guard !usedTurnIDs.contains(turn.id) else { continue }
-            let body = String(turn.content.prefix(480))
+            let body = Self.sentenceBoundedPrefix(turn.content, limit: 480)
             let line = "[T\(DateFormatting.shortID(turn.id))] \(turn.memberName)(R\(turn.roundIndex)/\(turn.kind.rawValue))：\(body)"
             guard used + line.count + 1 <= maxChars else { continue }
             selectedRecent.append(line)
