@@ -306,7 +306,8 @@ enum PlainLanguageNormalizer {
 
     nonisolated private static func annotateVerticalContentIfNeeded(_ text: String) -> String {
         guard text.contains("垂直内容"), !text.contains("垂直内容（") else { return text }
-        return text.replacingOccurrences(of: "垂直内容", with: "垂直内容（只讲给某一类具体人群听的内容）", count: 1)
+        guard let range = text.range(of: "垂直内容") else { return text }
+        return text.replacingCharacters(in: range, with: "垂直内容（只讲给某一类具体人群听的内容）")
     }
 
     nonisolated private static func cjkCount(_ text: String) -> Int {

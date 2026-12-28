@@ -446,9 +446,10 @@ enum DisagreementHeuristic {
         let newTitleConcepts = conceptSignature(title)
         let newAxis = axisIDs(combined)
         let newPair = memberIDs
-        return existing.contains { item in
+        return existing.contains(where: { (item: Disagreement) -> Bool in
             let existingCombined = item.title + " " + item.detail
             let oldText = existingCombined
+            let existingConcepts = conceptSignature(existingCombined)
             let oldPair = Set(item.positions.map { $0.memberID })
             // 同一规范主轴 + 同一对立成员对：不同轮次换措辞重复登记同一分歧；
             // 或同时命中至少 2 条规范主轴（如「平台 vs 垂直」+「基础设施 vs 应用层」）说明是同一复合主轴改写。
@@ -468,14 +469,13 @@ enum DisagreementHeuristic {
             if samePair && sharedConceptsForRun && bothAboutRunCriteria { return true }
             let titleSimilarity = similarity(title, item.title)
             let detailSimilarity = similarity(combined, existingCombined)
-            let existingConcepts = conceptSignature(existingCombined)
             let sharedConcepts = newConcepts.intersection(existingConcepts).count
             let titleShared = newTitleConcepts.intersection(conceptSignature(item.title)).count
             if titleSimilarity >= 0.55 || detailSimilarity >= 0.48 { return true }
             // 同一组概念主轴 + 字面有一定重合，或标题命中至少 2 个共同概念簇 → 判为同主轴改写
             return (sharedConcepts >= 2 && detailSimilarity >= 0.26)
                 || (titleShared >= 2 && sharedConcepts >= 1)
-        }
+        })
     }
 
     /// 从实际发言的内容识别结果中按主题聚类提取新分歧（用于追问 / 二次辩论阶段）。
